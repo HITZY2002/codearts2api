@@ -48,17 +48,50 @@ func TestGateway502DoesNotCoolAccount(t *testing.T) {
 	}
 }
 
+// 华为云 WAF 风控页同样是平台侧抖动：502 + HTML（CloudWAF / 访问被拦截）。
+// 2026-12-01 01:19、01:38 两波实测，4 个账号里 3 个在 3 秒内依次冷却 10 分钟，
+// 期间全部 codearts 模型 503。WAF 拦截与账号凭据无关，换账号只会再被拦一次。
+func TestCloudWAF502DoesNotCoolAccount(t *testing.T) {
+	a := &auth.Auth{UserID: "u-waf", UserName: "u-waf", AccessKeyID: "AK", SecretAccessKey: "SK", CloudDragonTok: "ST"}
+	p, err := pool.New([]*auth.Auth{a}, pool.Config{}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := NewHandler(Config{Pool: p, Upstream: upstream.New(time.Second), ErrCooldown: time.Minute, ErrThreshold: 1})
+
+	body := `InferHub.MaaS.003002002.502 <!DOCTYPE html><html style="height:100%;width:100%"><head>` +
+		`<meta http-equiv="Content-Type" content="text/html; charset=utf-8" />` +
+		`<meta http-equiv="Server" content="CloudWAF" />` +
+		`<title id="title">访问被拦截！</title></head><body onload="bindall()"></body></html>`
+	errWAF := &upstream.ApiError{Code: 502, Status: 502, Path: "/api/v2/chat/completions", Message: body}
+
+	if h.handleUpstreamError(p.Get("u-waf"), "glm-5.3-flash", errWAF) {
+		t.Error("WAF 风控不是模型级不可用，不该返回 true 结束轮转")
+	}
+	if !p.Healthy("u-waf") {
+		t.Error("WAF 502 不得冷却账号")
+	}
+	if st, _ := modelAvailability("u-waf", "glm-5.3-flash"); st == availUnusable {
+		t.Error("WAF 502 不得把模型标记为不可用")
+	}
+}
+
 func TestGatewayTransientClassifier(t *testing.T) {
 	yes := []string{
 		"InferHub.APIG.0101.404 The API does not exist or has not been published in the environment",
 		"inferhub.apig.0101.404 The API does not exist",
 		"The API does not exist or has not been published in the environment",
+		// 华为云 WAF 风控页（2026-12-01 01:19 / 01:38 实测，整池 3 个账号 3 秒内
+		// 被依次冷却 10 分钟）：502 + HTML，`<meta http-equiv="Server" content="CloudWAF" />`。
+		`InferHub.MaaS.003002002.502 <!DOCTYPE html><html style="height:100%;width:100%"><head><meta http-equiv="Server" content="CloudWAF" /><title id="title">访问被拦截！</title></head><body onload="bindall()">`,
+		"InferHub.MaaS.003002002.502 访问被拦截",
 	}
 	no := []string{
 		"InferHub.002002009.404 The model is not registered",
 		"TM.00001041 并发会话数已达上限(3个)",
 		"dial tcp: i/o timeout",
 		"upstream unavailable: connection reset",
+		"InferHub.MaaS.003002002.500 upstream service error",
 		"",
 	}
 	for _, s := range yes {

@@ -1204,13 +1204,20 @@ func isQueueLimitError(err *upstream.ApiError) bool {
 		strings.Contains(low, "tpm limit")
 }
 
-// isGatewayTransientMessage 识别华为 APIG 网关侧的「接口不存在/未发布」类抖动。
+// isGatewayTransientMessage 识别华为平台侧的「与账号无关」抖动。
 // 这类 5xx 与账号状态无关：换账号重试拿到的是一模一样的错误，因此既不能冷却
 // 账号，也不能把模型标记为对该账号不可用（那会让模型被下架整整 30 分钟）。
+//
+// 目前覆盖两类（都是实测踩过的）：
+//   - APIG 网关「接口不存在/未发布」：InferHub.APIG.0101.404
+//   - 华为云 WAF 风控页：InferHub.MaaS.003002002.502 + CloudWAF HTML
+//     （「访问被拦截！」，2026-12-01 01:19 / 01:38 两波把整池账号各冷却 10 分钟）
 func isGatewayTransientMessage(msg string) bool {
 	low := strings.ToLower(msg)
 	return strings.Contains(low, "inferhub.apig.0101.404") ||
-		strings.Contains(low, "the api does not exist or has not been published")
+		strings.Contains(low, "the api does not exist or has not been published") ||
+		(strings.Contains(low, "inferhub.maas.003002002.502") &&
+			(strings.Contains(low, "cloudwaf") || strings.Contains(msg, "访问被拦截")))
 }
 
 func truncateMsg(s string, n int) string {
