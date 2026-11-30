@@ -120,6 +120,93 @@ func TestCheckinRecoversConfirmationAndDailyReset(t *testing.T) {
 	}
 }
 
+func TestCheckinClaimsDailyCampaign34(t *testing.T) {
+	// 实测(2026-11-30): 真实投放列表里每日签到是 campaignId=34
+	//「每日签到领100积分」(10-26~12-31)，旧代码硬编码只认 1/4 导致永远领不到。
+	var writes []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"items": []any{
+				map[string]any{"campaignId": 34, "title": "每日签到领100积分", "status": "ELIGIBLE", "claimable": true, "benefitUnit": "CREDIT", "benefitAmount": 100, "pendingTotalAmount": 100, "extra": map[string]string{}},
+				map[string]any{"campaignId": 58, "title": "提交作品抽取咖啡券", "status": "WINDOW_ENDED", "claimable": false, "benefitUnit": "CREDIT", "benefitAmount": 400, "pendingTotalAmount": 0, "extra": map[string]string{}},
+			}}})
+			return
+		}
+		writes = append(writes, r.URL.Path)
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body["campaignId"] != float64(34) {
+			t.Errorf("claimed wrong campaign: %v", body)
+		}
+		_, _ = fmt.Fprint(w, `{"code":0,"message":"ok"}`)
+	}))
+	defer srv.Close()
+	c := New(time.Second)
+	c.snapBase = srv.URL
+	res, err := c.Checkin(context.Background(), SignCredential{AccessKeyID: "ak", SecretAccessKey: "sk", SecurityToken: "token"})
+	if err != nil || !res.OK || res.Credits != 100 {
+		t.Fatalf("campaign34 not claimed: result=%+v err=%v writes=%v", res, err, writes)
+	}
+	if len(writes) != 2 { // claim + confirm
+		t.Fatalf("expected claim+confirm, got writes=%v", writes)
+	}
+}
+
+func TestCheckinIgnoresKeywordMatchedUnknownCampaigns(t *testing.T) {
+	// 仅按标题关键字兜底会把有前置条件的活动误当成签到/新手福利。
+	// 一个独立、活跃、可领取的 CREDIT 活动只要标题含关键字，也必须被忽略；
+	// 只有白名单内的 34 可以 claim + confirm。
+	cases := []struct{ name, unknownTitle string }{
+		{name: "checkin keyword", unknownTitle: "签到有礼"},
+		{name: "new user keyword", unknownTitle: "新手成长计划"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			type write struct {
+				path string
+				id   int
+			}
+			var writes []write
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.Method == http.MethodGet {
+					_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"items": []any{
+						map[string]any{"campaignId": 34, "title": "每日签到领100积分", "status": "ELIGIBLE", "claimable": true, "benefitUnit": "CREDIT", "benefitAmount": 100, "pendingTotalAmount": 100, "extra": map[string]string{}},
+						map[string]any{"campaignId": 901, "title": tc.unknownTitle, "status": "ELIGIBLE", "claimable": true, "benefitUnit": "CREDIT", "benefitAmount": 500, "pendingTotalAmount": 500, "extra": map[string]string{}},
+					}}})
+					return
+				}
+				var body struct {
+					ID int `json:"campaignId"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+				}
+				writes = append(writes, write{path: r.URL.Path, id: body.ID})
+				_, _ = fmt.Fprint(w, `{"code":0,"message":"ok"}`)
+			}))
+			defer srv.Close()
+			c := New(time.Second)
+			c.snapBase = srv.URL
+			res, err := c.Checkin(context.Background(), SignCredential{AccessKeyID: "ak", SecretAccessKey: "sk", SecurityToken: "token"})
+			if err != nil {
+				t.Fatalf("checkin failed: %v", err)
+			}
+			if !res.OK || res.Credits != 100 {
+				t.Fatalf("campaign34 not claimed: result=%+v writes=%v", res, writes)
+			}
+			if len(res.Campaigns) != 1 || res.Campaigns[0].CampaignID != 34 || res.Campaigns[0].Status != "CONFIRMED" {
+				t.Fatalf("unknown keyword campaign must not be reported: %+v", res.Campaigns)
+			}
+			want := []write{{EpCreditClaim, 34}, {EpCreditConfirm, 34}}
+			if !reflect.DeepEqual(writes, want) {
+				t.Fatalf("unknown keyword campaign received writes: got %v want %v", writes, want)
+			}
+		})
+	}
+}
+
 func TestCheckinNewUserAndMalformedResponses(t *testing.T) {
 	tests := []struct {
 		name, delivery, claim string

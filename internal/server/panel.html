@@ -208,10 +208,10 @@ input{font:inherit}
     </div>
     <div class="modal-b">
       <div class="steps">
-        <div><b>1.</b> 点击下方按钮在浏览器打开授权页</div>
-        <div><b>2.</b> 使用目标账号完成登录 / 授权</div>
-        <div><b>3.</b> 若浏览器停在 127.0.0.1，把地址栏中的完整回调地址粘贴到下方</div>
-        <div><b>4.</b> 回到本页，等待自动检测或点「我已授权」</div>
+        <div><b>1.</b> 点「复制链接」，粘贴到<b>无痕窗口</b>（Ctrl+Shift+N）打开——多账号务必用无痕，普通窗口会静默复用上个账号</div>
+        <div><b>2.</b> 在无痕窗口用目标账号登录华为并授权</div>
+        <div><b>3.</b> 完成后回调自动返回本服务，无需粘贴，本页自动检测到「登录成功」</div>
+        <div><b>4.</b> 若无痕窗口停在 127.0.0.1 但未提示成功，把地址栏完整 URL 粘贴到下方中转</div>
       </div>
       <div>
         <div class="muted" style="font-size:12px;margin-bottom:6px">授权链接</div>
@@ -466,9 +466,9 @@ async function startOAuth(){
     $("oauthOpen").disabled = false;
     $("oauthImport").disabled = false;
     $("oauthPoll").disabled = false;
-    setOAuthStatus("已生成链接，请打开授权页完成登录。正在自动检测…", null);
-    // 自动打开
-    try { window.open(data.auth_url, "_blank", "noopener,noreferrer"); } catch {}
+    setOAuthStatus("已生成链接：点「复制链接」→ 无痕窗口打开 → 用目标账号授权。正在自动检测…", null);
+    // 不自动打开授权页：授权页对已登录账号静默秒过，会直接绑到当前登录的账号上。
+    // 复制到无痕窗口是唯一可控的多账号授权路径（回调自动打回 127.0.0.1:port）。
     stopOAuthPoll();
     oauthTimer = setInterval(() => pollOAuth(true), 2500);
     // 立即 poll 一次（通常还是 pending）
@@ -500,7 +500,6 @@ async function importOAuthCallback(){
     setOAuthStatus(data.message || "回调已接收，继续等待授权结果…", null);
     if (data.next_url) {
       $("oauthUrl").textContent = data.next_url;
-      try { window.open(data.next_url, "_blank", "noopener,noreferrer"); } catch {}
     }
     setTimeout(() => pollOAuth(true), 500);
   } catch (e) {
