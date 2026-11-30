@@ -120,6 +120,39 @@ func TestCheckinRecoversConfirmationAndDailyReset(t *testing.T) {
 	}
 }
 
+func TestCheckinClaimsDailyCampaign34(t *testing.T) {
+	// 实测(2026-11-30): 真实投放列表里每日签到是 campaignId=34
+	//「每日签到领100积分」(10-26~12-31)，旧代码硬编码只认 1/4 导致永远领不到。
+	var writes []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"items": []any{
+				map[string]any{"campaignId": 34, "title": "每日签到领100积分", "status": "ELIGIBLE", "claimable": true, "benefitUnit": "CREDIT", "benefitAmount": 100, "pendingTotalAmount": 100, "extra": map[string]string{}},
+				map[string]any{"campaignId": 58, "title": "提交作品抽取咖啡券", "status": "WINDOW_ENDED", "claimable": false, "benefitUnit": "CREDIT", "benefitAmount": 400, "pendingTotalAmount": 0, "extra": map[string]string{}},
+			}}})
+			return
+		}
+		writes = append(writes, r.URL.Path)
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body["campaignId"] != float64(34) {
+			t.Errorf("claimed wrong campaign: %v", body)
+		}
+		_, _ = fmt.Fprint(w, `{"code":0,"message":"ok"}`)
+	}))
+	defer srv.Close()
+	c := New(time.Second)
+	c.snapBase = srv.URL
+	res, err := c.Checkin(context.Background(), SignCredential{AccessKeyID: "ak", SecretAccessKey: "sk", SecurityToken: "token"})
+	if err != nil || !res.OK || res.Credits != 100 {
+		t.Fatalf("campaign34 not claimed: result=%+v err=%v writes=%v", res, err, writes)
+	}
+	if len(writes) != 2 { // claim + confirm
+		t.Fatalf("expected claim+confirm, got writes=%v", writes)
+	}
+}
+
 func TestCheckinNewUserAndMalformedResponses(t *testing.T) {
 	tests := []struct {
 		name, delivery, claim string
