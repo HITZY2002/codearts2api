@@ -1,0 +1,74 @@
+package server
+
+import (
+	"testing"
+	"time"
+
+	"codearts2api/internal/auth"
+	"codearts2api/internal/pool"
+	"codearts2api/internal/upstream"
+)
+
+// 华为 APIG 网关级的 502（InferHub.APIG.0101.404 "The API does not exist or
+// has not been published in the environment"）是与账号无关的平台侧抖动。
+//
+// 实测线上（2026-11-30 23:27 / 23:44 / 2026-12-01 00:19 / 00:33 四波）：
+// 同一个请求轮转账号时，每个账号都拿到同样的 502，于是 handleUpstreamError
+// 走 `ae.Status >= 500` 分支把**整池账号依次冷却 10 分钟**，CPA 侧此后
+// 全部 codearts 模型都返回 503 no_healthy_account。
+//
+// 正确行为：记录日志，不冷却账号、不标记模型不可用、也不结束轮转。
+func TestGateway502DoesNotCoolAccount(t *testing.T) {
+	a := &auth.Auth{UserID: "u-gw", UserName: "u-gw", AccessKeyID: "AK", SecretAccessKey: "SK", CloudDragonTok: "ST"}
+	p, err := pool.New([]*auth.Auth{a}, pool.Config{}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := NewHandler(Config{Pool: p, Upstream: upstream.New(time.Second), ErrCooldown: time.Minute, ErrThreshold: 1})
+
+	err502 := &upstream.ApiError{
+		Code: 502, Status: 502, Path: "/api/v2/chat/completions",
+		Message: "InferHub.APIG.0101.404 The API does not exist or has not been published in the environment",
+	}
+	if h.handleUpstreamError(p.Get("u-gw"), "glm-5.3", err502) {
+		t.Error("网关抖动不是模型级不可用，不该返回 true 结束轮转")
+	}
+	if !p.Healthy("u-gw") {
+		t.Error("网关级 502 不得冷却账号：轮转会因此把整池账号挨个冷却")
+	}
+	if st, _ := modelAvailability("u-gw", "glm-5.3"); st == availUnusable {
+		t.Error("网关抖动不得把模型标记为不可用（会误下架 30 分钟）")
+	}
+
+	// 真正的账号级故障（非网关签名）仍然必须冷却。
+	err503 := &upstream.ApiError{Code: 503, Status: 503, Path: "/api/v2/chat/completions", Message: "upstream unavailable: connection reset"}
+	h.handleUpstreamError(p.Get("u-gw"), "glm-5.3", err503)
+	if p.Healthy("u-gw") {
+		t.Error("普通 5xx 仍应冷却账号，不能被网关豁免顺手放过")
+	}
+}
+
+func TestGatewayTransientClassifier(t *testing.T) {
+	yes := []string{
+		"InferHub.APIG.0101.404 The API does not exist or has not been published in the environment",
+		"inferhub.apig.0101.404 The API does not exist",
+		"The API does not exist or has not been published in the environment",
+	}
+	no := []string{
+		"InferHub.002002009.404 The model is not registered",
+		"TM.00001041 并发会话数已达上限(3个)",
+		"dial tcp: i/o timeout",
+		"upstream unavailable: connection reset",
+		"",
+	}
+	for _, s := range yes {
+		if !isGatewayTransientMessage(s) {
+			t.Errorf("应判为网关抖动: %q", s)
+		}
+	}
+	for _, s := range no {
+		if isGatewayTransientMessage(s) {
+			t.Errorf("不应判为网关抖动: %q", s)
+		}
+	}
+}
