@@ -1,6 +1,12 @@
 package server
 
 import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -45,6 +51,38 @@ func TestGateway502DoesNotCoolAccount(t *testing.T) {
 	h.handleUpstreamError(p.Get("u-gw"), "glm-5.3", err503)
 	if p.Healthy("u-gw") {
 		t.Error("普通 5xx 仍应冷却账号，不能被网关豁免顺手放过")
+	}
+}
+
+// 福利模型摘头重试成功后，客户端要记住「这模型别走福利路由」，否则每次请求
+// 都要先吃一趟 502 再降级——延迟翻倍且会被上游当成异常流量。
+func TestBenefitFallbackRememberedPerModel(t *testing.T) {
+	var benefitHits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		if r.Header.Get(upstream.HeaderMaasType) == upstream.MaasBenefit {
+			atomic.AddInt32(&benefitHits, 1)
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = io.WriteString(w, "InferHub.APIG.0101.404 The API does not exist or has not been published in the environment")
+			return
+		}
+		_, _ = io.WriteString(w, `data: {"choices":[{"delta":{"role":"assistant","content":"ok"}}]}`+"\n\n")
+	}))
+	defer srv.Close()
+
+	c := upstream.NewWithChatEndpoint(5*time.Second, srv.URL)
+	cred := upstream.SignCredential{AccessKeyID: "AK", SecretAccessKey: "SK", SecurityToken: "ST"}
+	for i := 0; i < 3; i++ {
+		rc, err := c.ChatStreamWithOptions(context.Background(), strings.Repeat("d", 32),
+			[]upstream.ChatMessage{{Role: "user", Content: "hi"}}, "", cred, "u", "glm-5.3-flash", upstream.ChatOptions{}, true)
+		if err != nil {
+			t.Fatalf("第 %d 次调用失败：%v", i+1, err)
+		}
+		_, _ = io.Copy(io.Discard, rc)
+		rc.Close()
+	}
+	if n := atomic.LoadInt32(&benefitHits); n != 1 {
+		t.Fatalf("降级结论应被记住：3 次调用只该有 1 次带福利头，实际 %d", n)
 	}
 }
 

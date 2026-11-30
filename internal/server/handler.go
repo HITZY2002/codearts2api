@@ -1142,10 +1142,11 @@ func (h *Handler) handleUpstreamError(acct *pool.Account, model string, err erro
 		case ae.Status == 401 || ae.Code == 401:
 			h.cfg.Pool.Disable(acct.Name, "401 "+ae.Message)
 		case isGatewayTransientMessage(ae.Message):
-			// 华为 APIG 网关级抖动（InferHub.APIG.0101.404 "The API does not exist
-			// or has not been published"）：与账号无关，每次轮转都会拿到同样的
-			// 502。若按 `Status >= 500` 冷却，整池账号会在几秒内依次被判死，
-			// 之后所有模型 503 长达 10 分钟（2026-11-30 实测四波）。
+			// 华为平台侧抖动（APIG.0101.404「接口不存在/未发布」、CloudWAF 风控页）：
+			// 与账号无关，每次轮转都会拿到同样的 502。若按 `Status >= 500` 冷却，
+			// 整池账号会在几秒内依次被判死，之后所有模型 503 长达 10 分钟
+			// （2026-11-30 23:27 / 23:44 / 2026-12-01 00:19 / 00:33 / 01:19 / 01:38
+			// 实测六波）。
 			log.Printf("upstream gateway transient account=%s msg=%s", acct.Name, truncateMsg(ae.Message, 120))
 		case ae.Status == 429:
 			h.cfg.Pool.Cooldown(acct.Name, pool.CoolSoft, h.cfg.SoftCooldown, ae.Error())
@@ -1204,20 +1205,10 @@ func isQueueLimitError(err *upstream.ApiError) bool {
 		strings.Contains(low, "tpm limit")
 }
 
-// isGatewayTransientMessage 识别华为平台侧的「与账号无关」抖动。
-// 这类 5xx 与账号状态无关：换账号重试拿到的是一模一样的错误，因此既不能冷却
-// 账号，也不能把模型标记为对该账号不可用（那会让模型被下架整整 30 分钟）。
-//
-// 目前覆盖两类（都是实测踩过的）：
-//   - APIG 网关「接口不存在/未发布」：InferHub.APIG.0101.404
-//   - 华为云 WAF 风控页：InferHub.MaaS.003002002.502 + CloudWAF HTML
-//     （「访问被拦截！」，2026-12-01 01:19 / 01:38 两波把整池账号各冷却 10 分钟）
+// isGatewayTransientMessage 见 upstream.IsGatewayTransientMessage
+// （分类器放在 upstream 包，福利路由降级也要用同一个判定）。
 func isGatewayTransientMessage(msg string) bool {
-	low := strings.ToLower(msg)
-	return strings.Contains(low, "inferhub.apig.0101.404") ||
-		strings.Contains(low, "the api does not exist or has not been published") ||
-		(strings.Contains(low, "inferhub.maas.003002002.502") &&
-			(strings.Contains(low, "cloudwaf") || strings.Contains(msg, "访问被拦截")))
+	return upstream.IsGatewayTransientMessage(msg)
 }
 
 func truncateMsg(s string, n int) string {

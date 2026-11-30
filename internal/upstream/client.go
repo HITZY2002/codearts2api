@@ -124,6 +124,9 @@ type Client struct {
 	srcMu   sync.Mutex
 	srcFail map[string]time.Time
 
+	// 记住的降级结论：该模型在该账号上带 maas_type: benefit 会 404，改走无头。
+	benefitFallback sync.Map // chatModelKey -> true
+
 	// Each pool account has its own client. Keep accepted model IDs separate
 	// for its normal and benefit routes.
 	chatModelIDs sync.Map // chatModelKey -> accepted spelling
@@ -568,6 +571,12 @@ func (c *Client) sendModelChatV2(ctx context.Context, body map[string]any, model
 	canonical := CanonicalModel(model)
 	lower := strings.ToLower(canonical)
 	key := chatModelKey{id: lower, benefit: benefit}
+	// 之前实测过「福利头 + 该模型」会 404 的，直接走无头，不再多打一趟。
+	if benefit {
+		if _, ok := c.benefitFallback.Load(key); ok {
+			benefit = false
+		}
+	}
 	first, alternate := canonical, lower
 	if original := strings.TrimSpace(model); canonical == lower && strings.EqualFold(canonical, original) {
 		alternate = original
@@ -578,6 +587,15 @@ func (c *Client) sendModelChatV2(ctx context.Context, body map[string]any, model
 
 	body["model"] = first
 	rc, err := c.sendChatV2(ctx, body, traceID, cred, cred.SecurityToken, chatID, sessionID, benefit)
+	if err != nil && benefit && isGateway404(err.Error()) {
+		// 2026-12-01 实测：glm-5.3-flash 带 maas_type: benefit 必 502
+		// （InferHub.APIG.0101.404），不带则正常。福利网关已不再提供该模型，
+		// 而模型本身仍可用——摘头重试，并记住这条结论。
+		rc, err = c.sendChatV2(ctx, body, traceID, cred, cred.SecurityToken, chatID, sessionID, false)
+		if err == nil {
+			c.benefitFallback.Store(key, true)
+		}
+	}
 	if err == nil || alternate == first || !isModelIDError(err.Error()) {
 		return rc, err
 	}
