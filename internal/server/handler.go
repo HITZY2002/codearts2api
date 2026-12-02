@@ -840,6 +840,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			rc.Close()
 		}
 		if serr != nil {
+			// 显式 WAF 拦截是本次请求的终点：上游已经明确拒绝，换账号只会再被
+			// 拦一次，因此直接返回上游失败，不轮转、不处罚账号或模型。
+			if isExplicitWAFBlockError(serr) {
+				h.cfg.Pool.ReleaseLock(acct.Name)
+				log.Printf("upstream WAF block account=%s: %s", acct.Name, truncateMsg(serr.Error(), 160))
+				writeUpstreamFailure(w, serr)
+				return
+			}
 			modelDenied := upstreamUnavailableReason(serr) == modelAccessDeniedReason
 			if modelDenied {
 				markUnusable(acct.UID, model, modelAccessDeniedReason)
@@ -859,6 +867,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 			lastErr = serr
 			if readCompletion {
+				// 非流式先把 SSE 聚合完；正文之后才出现的平台级错误走
+				// UpstreamError，同样不能用普通 5xx 的账号冷却。
+				if isGatewayTransientError(serr) {
+					logGatewayTransient(acct.Name, serr)
+					continue
+				}
 				h.cfg.Pool.Cooldown(acct.Name, pool.CoolErr, h.cfg.ErrCooldown, serr.Error())
 				continue
 			}
@@ -898,9 +912,16 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			rc.Close()
 			if werr != nil {
 				log.Printf("chat stream account=%s error: %v", acct.Name, werr)
-				if upstreamUnavailableReason(werr) == modelAccessDeniedReason {
+				switch {
+				case isExplicitWAFBlockError(werr):
+					// 流已开始，状态码无法再改；把上游失败留在流内，且不处罚账号。
+					log.Printf("upstream WAF block account=%s after stream start: %s", acct.Name, truncateMsg(werr.Error(), 160))
+				case isGatewayTransientError(werr):
+					// APIG/WAF 平台抖动与账号无关，换账号也是同样结果。
+					logGatewayTransient(acct.Name, werr)
+				case upstreamUnavailableReason(werr) == modelAccessDeniedReason:
 					markUnusable(acct.UID, model, modelAccessDeniedReason)
-				} else if !isParamInvalidError(werr) {
+				case !isParamInvalidError(werr):
 					h.cfg.Pool.NoteError(acct.Name, h.cfg.ErrThreshold, h.cfg.ErrCooldown)
 				}
 			} else {
@@ -1127,6 +1148,12 @@ func (h *Handler) handleUpstreamError(acct *pool.Account, model string, err erro
 	if isParamInvalidError(err) {
 		return false
 	}
+	// 平台级错误可能以 HTTP 错误（ApiError）或 SSE 内嵌错误（UpstreamError）
+	// 两种载体出现；必须在任何账号/模型处罚之前用 typed error 统一识别。
+	if isGatewayTransientError(err) {
+		logGatewayTransient(acct.Name, err)
+		return false
+	}
 	var ae *upstream.ApiError
 	if errors.As(err, &ae) {
 		// 「模型对这个账号不可用」是账号能力问题，不是账号故障，必须在状态码分支
@@ -1141,12 +1168,6 @@ func (h *Handler) handleUpstreamError(acct *pool.Account, model string, err erro
 		switch {
 		case ae.Status == 401 || ae.Code == 401:
 			h.cfg.Pool.Disable(acct.Name, "401 "+ae.Message)
-		case isGatewayTransientMessage(ae.Message):
-			// 华为 APIG 网关级抖动（InferHub.APIG.0101.404 "The API does not exist
-			// or has not been published"）：与账号无关，每次轮转都会拿到同样的
-			// 502。若按 `Status >= 500` 冷却，整池账号会在几秒内依次被判死，
-			// 之后所有模型 503 长达 10 分钟（2026-11-30 实测四波）。
-			log.Printf("upstream gateway transient account=%s msg=%s", acct.Name, truncateMsg(ae.Message, 120))
 		case ae.Status == 429:
 			h.cfg.Pool.Cooldown(acct.Name, pool.CoolSoft, h.cfg.SoftCooldown, ae.Error())
 		case ae.Status == 400 && isConcurrentLimitError(ae.Message):
@@ -1204,6 +1225,58 @@ func isQueueLimitError(err *upstream.ApiError) bool {
 		strings.Contains(low, "tpm limit")
 }
 
+// upstreamErrorText 提取 typed 上游错误的可判定文本。
+// 只认 ApiError / UpstreamError，避免把任意网络错误文本误判为平台级响应。
+func upstreamErrorText(err error) (string, bool) {
+	var apiErr *upstream.ApiError
+	if errors.As(err, &apiErr) {
+		return apiErr.Message, true
+	}
+	var streamErr *upstream.UpstreamError
+	if errors.As(err, &streamErr) {
+		return strings.TrimSpace(streamErr.Code + " " + streamErr.Msg), true
+	}
+	return "", false
+}
+
+// isExplicitWAFBlockMessage 只匹配线上实测到的 CloudWAF 风控页签名：
+// InferHub.MaaS.003002002.502 且正文带 CloudWAF 或「访问被拦截」。
+func isExplicitWAFBlockMessage(msg string) bool {
+	low := strings.ToLower(msg)
+	return strings.Contains(low, "inferhub.maas.003002002.502") &&
+		(strings.Contains(low, "cloudwaf") || strings.Contains(msg, "访问被拦截"))
+}
+
+// isAuthAPIError 识别 typed ApiError 的 401。
+// 401 是账号级 auth 结论，必须优先于任何平台文本分类，仍走原有 Disable 分支。
+func isAuthAPIError(err error) bool {
+	var apiErr *upstream.ApiError
+	return errors.As(err, &apiErr) && (apiErr.Status == 401 || apiErr.Code == 401)
+}
+
+// isExplicitWAFBlockError 识别 typed 上游错误里的显式 WAF 拦截。
+func isExplicitWAFBlockError(err error) bool {
+	if isAuthAPIError(err) {
+		return false
+	}
+	msg, ok := upstreamErrorText(err)
+	return ok && isExplicitWAFBlockMessage(msg)
+}
+
+// isGatewayTransientError 识别 typed 上游错误里的平台级抖动。
+func isGatewayTransientError(err error) bool {
+	if isAuthAPIError(err) {
+		return false
+	}
+	msg, ok := upstreamErrorText(err)
+	return ok && isGatewayTransientMessage(msg)
+}
+
+func logGatewayTransient(account string, err error) {
+	msg, _ := upstreamErrorText(err)
+	log.Printf("upstream gateway transient account=%s msg=%s", account, truncateMsg(msg, 160))
+}
+
 // isGatewayTransientMessage 识别华为平台侧的「与账号无关」抖动。
 // 这类 5xx 与账号状态无关：换账号重试拿到的是一模一样的错误，因此既不能冷却
 // 账号，也不能把模型标记为对该账号不可用（那会让模型被下架整整 30 分钟）。
@@ -1212,12 +1285,14 @@ func isQueueLimitError(err *upstream.ApiError) bool {
 //   - APIG 网关「接口不存在/未发布」：InferHub.APIG.0101.404
 //   - 华为云 WAF 风控页：InferHub.MaaS.003002002.502 + CloudWAF HTML
 //     （「访问被拦截！」，2026-12-01 01:19 / 01:38 两波把整池账号各冷却 10 分钟）
+//
+// 注意：WAF 虽然同属平台抖动，但它是本次请求的终点（见 isExplicitWAFBlockError），
+// 调用方必须先判 WAF 再走普通轮转。
 func isGatewayTransientMessage(msg string) bool {
 	low := strings.ToLower(msg)
 	return strings.Contains(low, "inferhub.apig.0101.404") ||
 		strings.Contains(low, "the api does not exist or has not been published") ||
-		(strings.Contains(low, "inferhub.maas.003002002.502") &&
-			(strings.Contains(low, "cloudwaf") || strings.Contains(msg, "访问被拦截")))
+		isExplicitWAFBlockMessage(msg)
 }
 
 func truncateMsg(s string, n int) string {
@@ -1242,6 +1317,17 @@ func writeOpenAIError(w http.ResponseWriter, status int, code, msg string) {
 	writeJSON(w, status, map[string]any{
 		"error": map[string]any{"message": msg, "type": "api_error", "code": code},
 	})
+}
+
+// writeUpstreamFailure 直接把上游失败返回给客户端。
+// 显式 WAF 拦截使用该路径：不轮转账号，状态码沿用 ApiError（SSE 内嵌错误默认 502）。
+func writeUpstreamFailure(w http.ResponseWriter, err error) {
+	status := http.StatusBadGateway
+	var ae *upstream.ApiError
+	if errors.As(err, &ae) && ae.Status >= 400 && ae.Status <= 599 {
+		status = ae.Status
+	}
+	writeOpenAIError(w, status, "upstream_error", truncateMsg(err.Error(), 300))
 }
 
 func randHex(n int) string {
