@@ -47,6 +47,9 @@ type Config struct {
 	LoginConfig upstream.LoginConfig
 	// OAuthCallbackHost 可选：覆盖授权链接回调 host（如 https://oneapi.example.com/codearts）。
 	OAuthCallbackHost string
+	// HistoryFile 调用历史 JSONL 路径；HistoryLimit 内存保留条数。
+	HistoryFile  string
+	HistoryLimit int
 }
 
 var dynamicModelsCache struct {
@@ -88,6 +91,9 @@ const (
 
 const maxBodyBytes = 8 << 20
 
+// streamFailureMessage 是写入调用历史/JSONL 的稳定错误摘要；上游原文只进服务端日志。
+const streamFailureMessage = "upstream stream failed"
+
 // Handler 主路由。
 type Handler struct {
 	cfg   Config
@@ -101,6 +107,8 @@ type Handler struct {
 
 	loginMu sync.Mutex
 	logins  map[string]*pendingLogin
+
+	hist *History // 调用历史（模型/首字/命中率/扣减积分）
 }
 
 // pendingLogin WebUI 登录中间状态。
@@ -151,6 +159,7 @@ func NewHandler(cfg Config) *Handler {
 		cfg: cfg, mux: http.NewServeMux(), oauth: newOAuthStore(),
 		chats: map[string]string{}, logins: map[string]*pendingLogin{},
 		convAcct: map[string]string{},
+		hist:     NewHistory(cfg.HistoryFile, cfg.HistoryLimit),
 	}
 	h.loadChats()
 	h.mux.HandleFunc("POST /v1/chat/completions", h.withAuth(h.chatCompletions))
@@ -163,7 +172,9 @@ func NewHandler(cfg Config) *Handler {
 	h.mux.HandleFunc("GET /panel", h.servePanel)
 	h.mux.HandleFunc("GET /panel/", h.servePanel)
 	h.mux.HandleFunc("GET /admin/api/overview", h.withAuth(h.adminOverview))
+	h.mux.HandleFunc("GET /admin/api/history", h.withAuth(h.adminHistory))
 	h.mux.HandleFunc("POST /admin/api/credits", h.withAuth(h.adminCredits))
+	h.mux.HandleFunc("GET /admin/api/credits/balance", h.withAuth(h.adminCreditBalances))
 	h.mux.HandleFunc("POST /admin/api/checkin", h.withAuth(h.adminCheckin))
 	h.mux.HandleFunc("POST /admin/api/keepalive", h.withAuth(h.adminKeepalive))
 	h.mux.HandleFunc("POST /admin/api/reload", h.withAuth(h.adminReload))
@@ -656,6 +667,27 @@ func catalogHas(models []upstream.ModelInfo, wantLower string) bool {
 // ---------------------------------------------------------------------------
 
 func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+	callStart := time.Now()
+	tw := &telemetryWriter{ResponseWriter: w}
+	w = tw
+	var (
+		callModel  string
+		callAcct   string
+		callUsage  map[string]any
+		callStream bool
+		callOK     bool
+		callErr    string
+	)
+	defer func() {
+		if callModel == "" {
+			return
+		}
+		if !callOK && callErr == "" && tw.Status() >= 400 {
+			callErr = http.StatusText(tw.Status())
+		}
+		h.recordCall(callModel, callAcct, callStream, tw, callStart, callUsage, callOK, callErr)
+	}()
+
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "read body: "+err.Error())
@@ -693,6 +725,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// OpenAI 线格式本身不携带会话 ID；conversationIDFor 用首条 user 消息
 	// 为整条 Agent 工具链固定 CodeArts 内置 chat_id 与账号亲和。V2 接口
 	// 不保留语义上下文，所以每轮仍重放完整 OpenAI 历史。
+	callModel, callStream = model, req.Stream
 	explicitChat := validChatID(req.ConversationID)
 	stickyAcct := ""
 	if explicitChat {
@@ -792,6 +825,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		var serr error
 		authRetried := false
 		// 限时福利路由按「本次实际使用的账号」判定：账号池里套餐可能不同。
+		callAcct = acct.Name
 		benefit := upstream.IsBenefitModel(acct.UID, model)
 		noteTraffic(acct.UID) // 有真实流量：本轮探测整体避让
 		for retry := 0; retry < h.cfg.QueueMaxAttempts; retry++ {
@@ -891,12 +925,17 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				usage = func(comp *upstream.RawCompletion) map[string]any { return usageEstimate(msgs, comp) }
 			}
 			werr := upstream.StreamCaptureWithUsage(w, rc, model, func(comp *upstream.RawCompletion) {
+				// 服务端统计只接受上游真实 usage；客户端估算只用于响应 compatibility。
+				if comp.Usage != nil {
+					callUsage = comp.Usage
+				}
 				storeChat()
 				// 流式传输中定期保活
 				h.cfg.Pool.PingKeepalive(acct.Name)
 			}, usage)
 			rc.Close()
 			if werr != nil {
+				callErr = streamFailureMessage
 				log.Printf("chat stream account=%s error: %v", acct.Name, werr)
 				if upstreamUnavailableReason(werr) == modelAccessDeniedReason {
 					markUnusable(acct.UID, model, modelAccessDeniedReason)
@@ -904,6 +943,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					h.cfg.Pool.NoteError(acct.Name, h.cfg.ErrThreshold, h.cfg.ErrCooldown)
 				}
 			} else {
+				callOK = true
 				markUsable(acct.UID, model)
 				h.cfg.Pool.NoteSuccess(acct.Name)
 			}
@@ -933,6 +973,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		storeChat()
 		h.cfg.Pool.NoteSuccess(acct.Name)
 
+		if comp.Usage != nil {
+			callUsage = comp.Usage
+		}
+		callOK = true
 		writeJSON(w, http.StatusOK, buildCompletion(model, comp.Reasoning, content, calls, finish, chatID, usageEstimate(msgs, comp)))
 		return
 	}

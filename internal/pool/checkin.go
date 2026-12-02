@@ -16,6 +16,7 @@ type CheckinClient interface {
 type CheckinStatus struct {
 	OK        bool      `json:"ok"`
 	Message   string    `json:"message"`
+	Credits   float64   `json:"credits"` // 本次上游实际返回的领取量，不做文案推断
 	CheckedAt time.Time `json:"checked_at"`
 }
 
@@ -54,7 +55,7 @@ func (p *Pool) Checkin(ctx context.Context, name string) (upstream.CheckinResult
 		result.OK, result.Message = false, err.Error()
 	}
 	a.mu.Lock()
-	a.checkin = &CheckinStatus{OK: result.OK, Message: result.Message, CheckedAt: time.Now()}
+	a.checkin = &CheckinStatus{OK: result.OK, Message: result.Message, Credits: result.Credits, CheckedAt: time.Now()}
 	a.mu.Unlock()
 	return result, err
 }

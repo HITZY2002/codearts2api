@@ -35,10 +35,18 @@ type Account struct {
 	Auth   *auth.Auth       `json:"-"`
 	Client *upstream.Client `json:"-"`
 
-	mu                sync.Mutex
-	refreshMu         sync.Mutex
-	checkinMu         sync.Mutex
-	checkin           *CheckinStatus
+	mu        sync.Mutex
+	refreshMu sync.Mutex
+	checkinMu sync.Mutex
+	checkin   *CheckinStatus
+	// 以下计数全部来自上游 usage，不做本地估算。
+	tokPrompt     int64 // prompt_tokens 累计
+	tokCompletion int64 // completion_tokens 累计
+	tokCached     int64 // cached_tokens 累计
+	calls         int64 // 成功调用次数
+	// creditsStat 是上游 statistics/plugin 的积分快照（内存态，不持久化）。
+	creditsStat       *upstream.CreditStat
+	creditsErr        string
 	lastValidated     time.Time
 	errCount          int
 	coolUntil         time.Time
@@ -155,15 +163,16 @@ func (p *Pool) AddAccount(a *auth.Auth) *Account {
 			existing.disabledReason = ""
 			existing.lastErr = ""
 			existing.mu.Unlock()
+			// 状态文件写入与账号增删共用 p.mu，避免并发 rename 同一个 .tmp。
+			p.saveStateLocked()
 			p.mu.Unlock()
-			p.saveState()
 			return existing
 		}
 		p.accounts[i] = existing
 	}
 	p.accounts = append(p.accounts, acct)
+	p.saveStateLocked()
 	p.mu.Unlock()
-	p.saveState()
 	log.Printf("pool account added name=%s uid=%s", acct.Name, a.UserID)
 	return acct
 }
@@ -186,28 +195,184 @@ func (p *Pool) List() []map[string]any {
 			reason = a.lastErr
 		}
 		out = append(out, map[string]any{
-			"name":              a.Name,
-			"uid":               a.UID,
-			"nickname":          a.UserName,
-			"user_name":         a.UserName,
-			"default_model":     a.DefaultModel,
-			"credits":           int64(0), // 保留旧字段；未查询真实余额
-			"checkin":           a.checkin,
-			"disabled":          a.disabled,
-			"cooling":           cooling,
-			"until":             until,
-			"err_count":         a.errCount,
-			"reason":            reason,
-			"last_error":        a.lastErr,
-			"active_concurrent": a.activeConcurrent,
-			"max_concurrent":    a.maxConcurrent,
-			"token_remaining":   a.Auth.Remaining().Round(time.Minute).String(),
-			"expires_at":        a.Auth.ExpiresAt().Format(time.RFC3339),
+			"name":               a.Name,
+			"uid":                a.UID,
+			"nickname":           a.UserName,
+			"user_name":          a.UserName,
+			"default_model":      a.DefaultModel,
+			"credits":            int64(0), // 保留旧字段；累计领取额不再作为余额
+			"credits_total":      creditTotal(a.creditsStat),
+			"credits_used":       creditUsed(a.creditsStat),
+			"credits_remain":     creditRemain(a.creditsStat),
+			"credits_expiring":   creditExpiring(a.creditsStat),
+			"credits_breakdown":  creditBreakdown(a.creditsStat),
+			"credits_fetched_at": creditFetchedAt(a.creditsStat),
+			"credits_err":        a.creditsErr,
+			"credits_stale":      a.creditsStat != nil && a.creditsErr != "",
+			"tokens_prompt":      a.tokPrompt,
+			"tokens_completion":  a.tokCompletion,
+			"tokens_cached":      a.tokCached,
+			"calls":              a.calls,
+			"checkin":            a.checkin,
+			"disabled":           a.disabled,
+			"cooling":            cooling,
+			"until":              until,
+			"err_count":          a.errCount,
+			"reason":             reason,
+			"last_error":         a.lastErr,
+			"active_concurrent":  a.activeConcurrent,
+			"max_concurrent":     a.maxConcurrent,
+			"token_remaining":    a.Auth.Remaining().Round(time.Minute).String(),
+			"expires_at":         a.Auth.ExpiresAt().Format(time.RFC3339),
 		})
 		a.mu.Unlock()
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i]["uid"].(string) < out[j]["uid"].(string) })
 	return out
+}
+
+// CreditTTL 控制积分快照的缓存时长：面板刷新走缓存，避免每次开页都打上游。
+const CreditTTL = 45 * time.Second
+
+// RefreshCredits 拉取单个账号的积分余额（上游 statistics/plugin）。
+// 快照只保存在内存；失败时保留上一份成功快照并记录错误。
+func (p *Pool) RefreshCredits(ctx context.Context, name string) *upstream.CreditStat {
+	a := p.Get(name)
+	if a == nil {
+		return nil
+	}
+	// Auth/Client 的替换都在 a.mu 下进行；先取快照，再在池锁外访问上游。
+	a.mu.Lock()
+	client, authz := a.Client, a.Auth
+	a.mu.Unlock()
+	if client == nil || authz == nil {
+		return nil
+	}
+	token, ak, sk := authz.Credentials()
+	st, _, err := client.CreditStatistics(ctx, upstream.SignCredential{
+		SecurityToken: token, AccessKeyID: ak, SecretAccessKey: sk,
+	})
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err == nil && st == nil {
+		err = fmt.Errorf("upstream returned empty credit snapshot")
+	}
+	if err != nil {
+		a.creditsErr = truncateErr(err)
+		return a.creditsStat
+	}
+	a.creditsErr = ""
+	a.creditsStat = st
+	return st
+}
+
+// RefreshCreditsStale 并发刷新所有过期快照（TTL 内直接复用）。
+func (p *Pool) RefreshCreditsStale(ctx context.Context) {
+	p.refreshCredits(ctx, false)
+}
+
+// RefreshCreditsAll 强制刷新所有启用账号的快照，忽略 TTL（面板「刷新余额」）。
+func (p *Pool) RefreshCreditsAll(ctx context.Context) {
+	p.refreshCredits(ctx, true)
+}
+
+func (p *Pool) refreshCredits(ctx context.Context, force bool) {
+	var wg sync.WaitGroup
+	for _, a := range p.Accounts() {
+		a.mu.Lock()
+		st := a.creditsStat
+		enabled := !a.disabled
+		name := a.Name
+		a.mu.Unlock()
+		fresh := st != nil && time.Since(time.Unix(st.FetchedAt, 0)) < CreditTTL
+		if !enabled || (fresh && !force) {
+			continue
+		}
+		wg.Add(1)
+		go func(name string) {
+			defer wg.Done()
+			c, cancel := context.WithTimeout(ctx, 20*time.Second)
+			defer cancel()
+			p.RefreshCredits(c, name)
+		}(name)
+	}
+	wg.Wait()
+}
+
+func creditTotal(st *upstream.CreditStat) any {
+	if st == nil {
+		return nil
+	}
+	return st.Total
+}
+
+func creditUsed(st *upstream.CreditStat) any {
+	if st == nil {
+		return nil
+	}
+	return st.Used
+}
+
+func creditRemain(st *upstream.CreditStat) any {
+	if st == nil {
+		return nil
+	}
+	return st.Remain
+}
+
+func creditExpiring(st *upstream.CreditStat) any {
+	if st == nil {
+		return nil
+	}
+	return st.Expiring
+}
+
+func creditFetchedAt(st *upstream.CreditStat) any {
+	if st == nil {
+		return nil
+	}
+	return st.FetchedAt
+}
+
+func creditBreakdown(st *upstream.CreditStat) any {
+	if st == nil {
+		return nil
+	}
+	return map[string]any{
+		"basic":      map[string]any{"total": st.Basic.Total, "used": st.Basic.Used, "remain": st.Basic.Remain},
+		"bonus":      map[string]any{"total": st.Bonus.Total, "used": st.Bonus.Used, "remain": st.Bonus.Remain},
+		"on_demand":  map[string]any{"total": st.OnDemand.Total, "used": st.OnDemand.Used, "remain": st.OnDemand.Remain},
+		"expires_at": st.ExpiresAt,
+	}
+}
+
+func truncateErr(err error) string {
+	msg := err.Error()
+	if len(msg) > 160 {
+		return msg[:160]
+	}
+	return msg
+}
+
+// AddUsage 累加一次成功调用的真实 token 用量（来源：上游响应 usage，不估算）。
+// usageKnown=false 时只记录成功次数，绝不把缺失 usage 写成 0 令牌。
+func (p *Pool) AddUsage(name string, prompt, completion, cached int, usageKnown bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, a := range p.accounts {
+		if a.Name == name || a.UID == name {
+			a.mu.Lock()
+			if usageKnown {
+				a.tokPrompt += int64(prompt)
+				a.tokCompletion += int64(completion)
+				a.tokCached += int64(cached)
+			}
+			a.calls++
+			a.mu.Unlock()
+			p.saveStateLocked()
+			return
+		}
+	}
 }
 
 // Stats 汇总。
@@ -227,7 +392,7 @@ func (p *Pool) Stats() (total, healthy, disabled, cooling int, credits int64) {
 		}
 		a.mu.Unlock()
 	}
-	credits = int64(healthy) // 面板「积分合计」位复用为健康数
+	credits = int64(healthy) // 面板「积分合计」位复用为健康数（保持 main 兼容）
 	return
 }
 
@@ -242,7 +407,7 @@ func (p *Pool) Enable(name string) bool {
 			a.disabledReason = ""
 			a.lastErr = ""
 			a.mu.Unlock()
-			p.saveState()
+			p.saveStateLocked()
 			return true
 		}
 	}
@@ -259,7 +424,7 @@ func (p *Pool) ClearCooldown(name string) bool {
 			a.coolUntil = time.Time{}
 			a.coolKind = CoolSoft
 			a.mu.Unlock()
-			p.saveState()
+			p.saveStateLocked()
 			return true
 		}
 	}
@@ -376,7 +541,7 @@ func (p *Pool) Cooldown(name string, kind CoolKind, dur time.Duration, reason st
 		a.mu.Unlock()
 		log.Printf("pool cooldown account=%s kind=%d dur=%s reason=%s", name, kind, dur, reason)
 	}
-	p.saveState()
+	p.saveStateLocked()
 }
 
 // NoteError 累计错误。
@@ -395,7 +560,7 @@ func (p *Pool) NoteError(name string, threshold int, cooldown time.Duration) {
 		}
 		a.mu.Unlock()
 	}
-	p.saveState()
+	p.saveStateLocked()
 }
 
 // NoteSuccess 清零错误计数。
@@ -425,7 +590,7 @@ func (p *Pool) Disable(name, reason string) {
 			log.Printf("pool disable account=%s reason=%s", name, reason)
 		}
 	}
-	p.saveState()
+	p.saveStateLocked()
 }
 
 // Healthy 查询账号可用。
@@ -911,12 +1076,16 @@ func (p *Pool) loadState() {
 		return
 	}
 	var data []struct {
-		Name      string    `json:"name"`
-		ErrCount  int       `json:"err_count"`
-		CoolUntil time.Time `json:"cool_until"`
-		Disabled  bool      `json:"disabled"`
-		Reason    string    `json:"reason"`
-		LastErr   string    `json:"last_error"`
+		Name          string    `json:"name"`
+		ErrCount      int       `json:"err_count"`
+		CoolUntil     time.Time `json:"cool_until"`
+		Disabled      bool      `json:"disabled"`
+		Reason        string    `json:"reason"`
+		LastErr       string    `json:"last_error"`
+		TokPrompt     int64     `json:"tokens_prompt"`
+		TokCompletion int64     `json:"tokens_completion"`
+		TokCached     int64     `json:"tokens_cached"`
+		Calls         int64     `json:"calls"`
 	}
 	if json.Unmarshal(raw, &data) != nil {
 		return
@@ -930,34 +1099,48 @@ func (p *Pool) loadState() {
 				a.disabled = s.Disabled
 				a.disabledReason = s.Reason
 				a.lastErr = s.LastErr
+				a.tokPrompt = s.TokPrompt
+				a.tokCompletion = s.TokCompletion
+				a.tokCached = s.TokCached
+				a.calls = s.Calls
 				a.mu.Unlock()
 			}
 		}
 	}
 }
 
-func (p *Pool) saveState() {
+// saveStateLocked 序列化并原子替换状态文件；调用方必须持有 p.mu，
+// 这样临时文件写入/rename 不会与账号增删或其他状态写入并发。
+func (p *Pool) saveStateLocked() {
 	if p.state == "" {
 		return
 	}
 	type entry struct {
-		Name      string    `json:"name"`
-		ErrCount  int       `json:"err_count"`
-		CoolUntil time.Time `json:"cool_until"`
-		Disabled  bool      `json:"disabled"`
-		Reason    string    `json:"reason"`
-		LastErr   string    `json:"last_error"`
+		Name          string    `json:"name"`
+		ErrCount      int       `json:"err_count"`
+		CoolUntil     time.Time `json:"cool_until"`
+		Disabled      bool      `json:"disabled"`
+		Reason        string    `json:"reason"`
+		LastErr       string    `json:"last_error"`
+		TokPrompt     int64     `json:"tokens_prompt"`
+		TokCompletion int64     `json:"tokens_completion"`
+		TokCached     int64     `json:"tokens_cached"`
+		Calls         int64     `json:"calls"`
 	}
 	out := make([]entry, 0, len(p.accounts))
 	for _, a := range p.accounts {
 		a.mu.Lock()
 		out = append(out, entry{
-			Name:      a.Name,
-			ErrCount:  a.errCount,
-			CoolUntil: a.coolUntil,
-			Disabled:  a.disabled,
-			Reason:    a.disabledReason,
-			LastErr:   a.lastErr,
+			Name:          a.Name,
+			ErrCount:      a.errCount,
+			CoolUntil:     a.coolUntil,
+			Disabled:      a.disabled,
+			Reason:        a.disabledReason,
+			LastErr:       a.lastErr,
+			TokPrompt:     a.tokPrompt,
+			TokCompletion: a.tokCompletion,
+			TokCached:     a.tokCached,
+			Calls:         a.calls,
 		})
 		a.mu.Unlock()
 	}
