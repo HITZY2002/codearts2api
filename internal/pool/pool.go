@@ -318,6 +318,29 @@ func (p *Pool) PickExcluding(tried map[string]bool) *Account {
 	return nil
 }
 
+// AcquireAlternateLock 原子地挑选一个未尝试过、健康且本地并发槽位空闲的账号，
+// 并在返回前占住该槽位。tried 同时按账号名和 UID 过滤（模型权限排除也走这里）。
+// 没有可用候选时返回 nil，调用方应继续原有的同账号排队重试。
+func (p *Pool) AcquireAlternateLock(tried map[string]bool) *Account {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	for _, a := range p.accounts {
+		if tried != nil && (tried[a.Name] || tried[a.UID]) {
+			continue
+		}
+		a.mu.Lock()
+		ok := !a.disabled && now.After(a.coolUntil) && a.activeConcurrent < a.maxConcurrent
+		if ok {
+			a.activeConcurrent++
+			a.mu.Unlock()
+			return a
+		}
+		a.mu.Unlock()
+	}
+	return nil
+}
+
 // Validate 校验并（必要时）自动刷新 token。带 5 分钟缓存。
 func (p *Pool) Validate(a *Account) (bool, error) {
 	a.mu.Lock()
