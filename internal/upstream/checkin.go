@@ -114,7 +114,17 @@ func (c *Client) FetchCreditCampaigns(ctx context.Context, cred SignCredential) 
 	return *data.Items, nil
 }
 
-// Checkin 领取每日签到（1）和新用户（4）积分。上游决定资格和每日刷新，
+// dailyCampaignIDs 是唯一允许自动领取的活动白名单：1、4 为历史签到/新手
+// 活动，34 为 2026-11 实测的「每日签到领100积分」。不能按标题关键字兜底，
+// 因为标题含「签到/新手」的活动也可能有前置条件（学生认证、提交作品抽奖）。
+var dailyCampaignIDs = map[int]bool{1: true, 4: true, 34: true}
+
+// isDailyCampaign 只按活动 ID 白名单判断，未知 ID 一律不领取。
+func isDailyCampaign(c CreditCampaign) bool {
+	return dailyCampaignIDs[c.ID]
+}
+
+// Checkin 领取白名单内 1/4/34 的每日签到与新手积分。上游决定资格和每日刷新，
 // 已领取不再 claim；CLAIMED 只补 confirm。调用方应串行化同一账号的领取。
 func (c *Client) Checkin(ctx context.Context, cred SignCredential) (CheckinResult, error) {
 	campaigns, err := c.FetchCreditCampaigns(ctx, cred)
@@ -123,7 +133,7 @@ func (c *Client) Checkin(ctx context.Context, cred SignCredential) (CheckinResul
 	}
 	out := CheckinResult{OK: true, Campaigns: make([]CreditClaimResult, 0)}
 	for _, campaign := range campaigns {
-		if campaign.ID != 1 && campaign.ID != 4 {
+		if !isDailyCampaign(campaign) {
 			continue
 		}
 		if campaign.BenefitUnit != "" && campaign.BenefitUnit != "CREDIT" {
