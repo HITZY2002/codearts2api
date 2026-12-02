@@ -60,7 +60,7 @@ func main() {
 		Pool:         p,
 		Upstream:     c,
 		APIKey:       cfg.APIKey,
-		MaxRotate:    3,
+		MaxRotate:    8,
 		SoftCooldown: cfg.SoftRateDur,
 		ErrThreshold: cfg.Cooldown.ErrThresh,
 		ErrCooldown:  cfg.ErrCooldownDur,

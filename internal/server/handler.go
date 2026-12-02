@@ -721,9 +721,25 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	var lastErr error
 	var modelAccessErr error
+	// pending 是已经通过 queue 换号原子预占并发槽位的账号：下一轮直接复用它，
+	// 不再调用 AcquireLockWait 二次占槽。
+	var pending *pool.Account
 	for i := 0; i < h.cfg.MaxRotate; i++ {
 		var acct *pool.Account
-		if stickyAcct != "" {
+		reserved := false
+		if pending != nil {
+			// 换号预占后到真正发起请求之间可能已被客户端取消；必须归还槽位再退出。
+			if r.Context().Err() != nil {
+				h.cfg.Pool.ReleaseLock(pending.Name)
+				pending = nil
+				writeOpenAIError(w, http.StatusServiceUnavailable, "client_cancelled", "client disconnected")
+				return
+			}
+			acct = pending
+			pending = nil
+			reserved = true
+		}
+		if acct == nil && stickyAcct != "" {
 			// 续接会话：锁定原账号（若仍健康）。
 			acct = h.cfg.Pool.Get(stickyAcct)
 			if acct == nil || !h.cfg.Pool.Healthy(stickyAcct) {
@@ -741,21 +757,34 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		tried[acct.Name] = true
 
+		// 每轮最多持有一个槽位；所有释放路径都走这个闭包，避免排队重试、
+		// 取消或重占失败时重复 Release 把别的请求的槽位减掉。
+		slotHeld := reserved
+		releaseSlot := func() {
+			if slotHeld {
+				h.cfg.Pool.ReleaseLock(acct.Name)
+				slotHeld = false
+			}
+		}
+
 		// 阻塞等待并发槽位（上游单账号并发会话释放慢，串行最稳）。
 		// 超时 180s 排队（5 个请求 × ~30s 上限），避免高并发立即失败跳号。
-		if !h.cfg.Pool.AcquireLockWait(acct.Name, 180*time.Second) {
-			log.Printf("account %s concurrent limit reached after wait, trying next", acct.Name)
-			continue
+		if !reserved {
+			if !h.cfg.Pool.AcquireLockWait(acct.Name, 180*time.Second) {
+				log.Printf("account %s concurrent limit reached after wait, trying next", acct.Name)
+				continue
+			}
+			slotHeld = true
 		}
 
 		ok, verr := h.cfg.Pool.Validate(acct)
 		if verr == nil && !ok {
-			h.cfg.Pool.ReleaseLock(acct.Name)
+			releaseSlot()
 			lastErr = errors.New("token invalid")
 			continue
 		}
 		if verr != nil {
-			h.cfg.Pool.ReleaseLock(acct.Name)
+			releaseSlot()
 			lastErr = verr
 			continue
 		}
@@ -791,6 +820,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		var rc io.ReadCloser
 		var serr error
 		authRetried := false
+		queueRotated := false
 		// 限时福利路由按「本次实际使用的账号」判定：账号池里套餐可能不同。
 		benefit := upstream.IsBenefitModel(acct.UID, model)
 		noteTraffic(acct.UID) // 有真实流量：本轮探测整体避让
@@ -816,9 +846,23 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if errors.As(serr, &ae) && isQueueLimitError(ae) {
+				// 上游该账号排队已满（TPM/并发会话）：池里还有未试过、健康且本地
+				// 并发槽位空闲的账号就立刻换号；换不了才回到同账号等待重试。
+				// 换号仍受 MaxRotate 总次数约束，避免最后一轮预占的槽位无人消费。
+				if i+1 < h.cfg.MaxRotate {
+					if alt := h.cfg.Pool.AcquireAlternateLock(tried); alt != nil {
+						log.Printf("upstream queue limit account=%s, rotating to account=%s", acct.Name, alt.Name)
+						tried[alt.Name] = true
+						releaseSlot()   // 旧槽位只在这里释放一次
+						stickyAcct = "" // 真正换号后才放弃显式会话亲和
+						pending = alt
+						queueRotated = true
+						break
+					}
+				}
 				log.Printf("upstream queue limit retry=%d/%d account=%s, waiting %s", retry+1, h.cfg.QueueMaxAttempts, acct.Name, h.cfg.QueueRetryDelay)
-				// 释放锁让其他请求有机会，等待后重新获取
-				h.cfg.Pool.ReleaseLock(acct.Name)
+				// 没有立刻可用的换号目标：释放锁让其他请求有机会，等待后重新获取。
+				releaseSlot()
 				select {
 				case <-time.After(h.cfg.QueueRetryDelay):
 				case <-r.Context().Done():
@@ -829,9 +873,15 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					lastErr = errors.New("concurrent limit: could not reacquire lock after wait")
 					break
 				}
+				slotHeld = true
 				continue
 			}
 			break // 非并发错误，跳出重试
+		}
+		if queueRotated {
+			// 排队已满导致的换号：不要冷却账号，直接换下一个。
+			lastErr = serr
+			continue
 		}
 		var comp *upstream.RawCompletion
 		readCompletion := serr == nil && !req.Stream
@@ -844,7 +894,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if modelDenied {
 				markUnusable(acct.UID, model, modelAccessDeniedReason)
 			}
-			h.cfg.Pool.ReleaseLock(acct.Name) // 释放槽位再换号
+			releaseSlot() // 释放槽位再换号
 			if isParamInvalidError(serr) {
 				// Client request-param problem: rotating accounts yields the same 400,
 				// and cooling accounts takes down the whole pool for minutes.
@@ -907,12 +957,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				markUsable(acct.UID, model)
 				h.cfg.Pool.NoteSuccess(acct.Name)
 			}
-			h.cfg.Pool.ReleaseLock(acct.Name) // 释放锁
+			releaseSlot()
 			return
 		}
 
 		markUsable(acct.UID, model)
-		h.cfg.Pool.ReleaseLock(acct.Name) // 释放锁
+		releaseSlot()
 
 		content, finish := comp.Content, comp.Finish
 		calls := fromUpstreamToolCalls(comp.ToolCalls)

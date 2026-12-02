@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -181,6 +182,299 @@ func TestChatCompletionsRetriesEmbeddedCodeArtsQueueLimit(t *testing.T) {
 	if attempts.Load() != 2 || !strings.Contains(rec.Body.String(), `"content":"recovered"`) {
 		t.Fatalf("queue retry did not recover: attempts=%d body=%s", attempts.Load(), rec.Body.String())
 	}
+}
+
+// writeQueueLimitSSE writes the embedded CodeArts TPM/queue response that the
+// handler must classify as retryable.
+func writeQueueLimitSSE(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	_, _ = io.WriteString(w, "data: {\"text\":\"[DONE]\",\"error_code\":\"InferHub.ModelArts.81111.429\",\"error_msg\":\"TPM limit reached\"}\n\n")
+}
+
+func writeChatSuccessSSE(w http.ResponseWriter, content string) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\""+content+"\"}}]}\n\n")
+	_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+	_, _ = io.WriteString(w, "data: [DONE]\n\n")
+}
+
+// queuePoolWithTwoAccounts builds a two-account pool whose accounts use
+// independent local mock upstreams. Names are derived from the test name so
+// package-global availability state cannot leak between repeated test runs.
+func queuePoolWithTwoAccounts(t *testing.T, primaryURL, fallbackURL string) (p *pool.Pool, primaryName, fallbackName string) {
+	t.Helper()
+	primaryName = t.Name() + "-primary"
+	fallbackName = t.Name() + "-fallback"
+	a := auth.New(primaryName, "tester", "domain", "token", "ak", "sk", time.Now().Add(time.Hour).Format(time.RFC3339), "", "")
+	b := auth.New(fallbackName, "tester", "domain", "token", "ak", "sk", time.Now().Add(time.Hour).Format(time.RFC3339), "", "")
+	p, err := pool.New([]*auth.Auth{a, b}, pool.Config{MaxConcurrent: 1}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Accounts()[0].Client = upstream.NewWithChatEndpoint(5*time.Second, primaryURL)
+	p.Accounts()[1].Client = upstream.NewWithChatEndpoint(5*time.Second, fallbackURL)
+	return p, primaryName, fallbackName
+}
+
+func assertAccountSlotFree(t *testing.T, p *pool.Pool, name string) {
+	t.Helper()
+	if !p.AcquireLock(name) {
+		t.Fatalf("account %s leaked its concurrency slot", name)
+	}
+	p.ReleaseLock(name)
+}
+
+func serveQueueChat(t *testing.T, h *Handler) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{
+		"model":"glm-5.2","stream":false,"messages":[{"role":"user","content":"hi"}]
+	}`))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+// A queue-limited account must hand the request to a healthy account that has
+// a free local slot immediately, not sit in the same-account retry delay.
+func TestChatCompletionsQueueRotatesToFreeAccount(t *testing.T) {
+	var primaryHits, fallbackHits atomic.Int32
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		primaryHits.Add(1)
+		writeQueueLimitSSE(w)
+	}))
+	defer primary.Close()
+	fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fallbackHits.Add(1)
+		writeChatSuccessSSE(w, "fallback-ok")
+	}))
+	defer fallback.Close()
+
+	p, primaryName, fallbackName := queuePoolWithTwoAccounts(t, primary.URL, fallback.URL)
+	h := NewHandler(Config{
+		Pool: p, DefaultModel: "glm-5.2", MaxRotate: 3,
+		QueueRetryDelay: 2 * time.Second, QueueMaxAttempts: 2,
+	})
+
+	start := time.Now()
+	rec := serveQueueChat(t, h)
+	elapsed := time.Since(start)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if got := primaryHits.Load(); got != 1 {
+		t.Fatalf("queue-limited account contacted %d times, want exactly 1", got)
+	}
+	if got := fallbackHits.Load(); got != 1 {
+		t.Fatalf("fallback account contacted %d times, want exactly 1", got)
+	}
+	if elapsed >= 2*time.Second {
+		t.Fatalf("fallback took %s; request entered the same-account retry delay", elapsed)
+	}
+	if !strings.Contains(rec.Body.String(), "fallback-ok") {
+		t.Fatalf("body=%s", rec.Body.String())
+	}
+	assertAccountSlotFree(t, p, primaryName)
+	assertAccountSlotFree(t, p, fallbackName)
+}
+
+// With no free alternate, the one-account retry policy must stay intact: the
+// saturated account is not contacted as a fallback and the primary recovers.
+func TestChatCompletionsQueueKeepsSameAccountWhenAlternateSaturated(t *testing.T) {
+	var primaryHits, fallbackHits atomic.Int32
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if primaryHits.Add(1) == 1 {
+			writeQueueLimitSSE(w)
+			return
+		}
+		writeChatSuccessSSE(w, "same-account-ok")
+	}))
+	defer primary.Close()
+	fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fallbackHits.Add(1)
+		writeChatSuccessSSE(w, "should-not-be-used")
+	}))
+	defer fallback.Close()
+
+	p, primaryName, fallbackName := queuePoolWithTwoAccounts(t, primary.URL, fallback.URL)
+	if !p.AcquireLock(fallbackName) {
+		t.Fatal("could not saturate fallback account")
+	}
+	fallbackReleased := false
+	releaseFallback := func() {
+		if !fallbackReleased {
+			p.ReleaseLock(fallbackName)
+			fallbackReleased = true
+		}
+	}
+	defer releaseFallback()
+
+	h := NewHandler(Config{
+		Pool: p, DefaultModel: "glm-5.2", MaxRotate: 3,
+		QueueRetryDelay: time.Millisecond, QueueMaxAttempts: 2,
+	})
+	rec := serveQueueChat(t, h)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if got := primaryHits.Load(); got != 2 {
+		t.Fatalf("primary account contacted %d times, want same-account retry twice", got)
+	}
+	if got := fallbackHits.Load(); got != 0 {
+		t.Fatalf("saturated fallback account contacted %d times, want 0", got)
+	}
+	if !strings.Contains(rec.Body.String(), "same-account-ok") {
+		t.Fatalf("body=%s", rec.Body.String())
+	}
+	releaseFallback()
+	assertAccountSlotFree(t, p, primaryName)
+	assertAccountSlotFree(t, p, fallbackName)
+}
+
+// The rotation budget caps total attempts: MaxRotate=1 leaves no room to try
+// another account, so the established same-account retry must still recover.
+func TestChatCompletionsQueueRespectsMaxRotateBudget(t *testing.T) {
+	var primaryHits, fallbackHits atomic.Int32
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if primaryHits.Add(1) == 1 {
+			writeQueueLimitSSE(w)
+			return
+		}
+		writeChatSuccessSSE(w, "budget-ok")
+	}))
+	defer primary.Close()
+	fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fallbackHits.Add(1)
+		writeChatSuccessSSE(w, "out-of-budget")
+	}))
+	defer fallback.Close()
+
+	p, primaryName, fallbackName := queuePoolWithTwoAccounts(t, primary.URL, fallback.URL)
+	h := NewHandler(Config{
+		Pool: p, DefaultModel: "glm-5.2", MaxRotate: 1,
+		QueueRetryDelay: time.Millisecond, QueueMaxAttempts: 2,
+	})
+	rec := serveQueueChat(t, h)
+
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "budget-ok") {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if got := primaryHits.Load(); got != 2 {
+		t.Fatalf("primary account contacted %d times, want 2", got)
+	}
+	if got := fallbackHits.Load(); got != 0 {
+		t.Fatalf("fallback account contacted %d times beyond MaxRotate=1", got)
+	}
+	assertAccountSlotFree(t, p, primaryName)
+	assertAccountSlotFree(t, p, fallbackName)
+}
+
+// An account already excluded for model permission must never be selected as
+// the queue fallback.
+func TestChatCompletionsQueueSkipsModelExcludedAccount(t *testing.T) {
+	const model = "glm-5.2"
+
+	var primaryHits, fallbackHits atomic.Int32
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if primaryHits.Add(1) == 1 {
+			writeQueueLimitSSE(w)
+			return
+		}
+		writeChatSuccessSSE(w, "excluded-skipped")
+	}))
+	defer primary.Close()
+	fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fallbackHits.Add(1)
+		writeChatSuccessSSE(w, "must-not-be-contacted")
+	}))
+	defer fallback.Close()
+
+	p, primaryName, fallbackName := queuePoolWithTwoAccounts(t, primary.URL, fallback.URL)
+	markUnusable(fallbackName, model, modelAccessDeniedReason)
+	t.Cleanup(func() { markUsable(fallbackName, model) })
+	h := NewHandler(Config{
+		Pool: p, DefaultModel: model, MaxRotate: 3,
+		QueueRetryDelay: time.Millisecond, QueueMaxAttempts: 2,
+	})
+	rec := serveQueueChat(t, h)
+
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "excluded-skipped") {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if got := fallbackHits.Load(); got != 0 {
+		t.Fatalf("model-excluded account contacted %d times, want 0", got)
+	}
+	assertAccountSlotFree(t, p, primaryName)
+	assertAccountSlotFree(t, p, fallbackName)
+}
+
+// Cancelling while waiting to retry the same account must not leak or
+// double-release the concurrency slot.
+func TestChatCompletionsQueueCancellationReleasesSlot(t *testing.T) {
+	var hits atomic.Int32
+	firstHit := make(chan struct{}, 1)
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		select {
+		case firstHit <- struct{}{}:
+		default:
+		}
+		writeQueueLimitSSE(w)
+	}))
+	defer primary.Close()
+
+	accountName := t.Name() + "-account"
+	a := auth.New(accountName, "tester", "domain", "token", "ak", "sk", time.Now().Add(time.Hour).Format(time.RFC3339), "", "")
+	p, err := pool.New([]*auth.Auth{a}, pool.Config{MaxConcurrent: 1}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Accounts()[0].Client = upstream.NewWithChatEndpoint(5*time.Second, primary.URL)
+	h := NewHandler(Config{
+		Pool: p, DefaultModel: "glm-5.2", MaxRotate: 1,
+		QueueRetryDelay: 5 * time.Second, QueueMaxAttempts: 3,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{
+		"model":"glm-5.2","stream":false,"messages":[{"role":"user","content":"hi"}]
+	}`)).WithContext(ctx)
+	rec := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		h.ServeHTTP(rec, req)
+		close(done)
+	}()
+
+	select {
+	case <-firstHit:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream account was not contacted")
+	}
+	// Wait until the handler has processed the queue response and released the
+	// slot for the same-account retry wait, then cancel while it is waiting.
+	deadline := time.Now().Add(2 * time.Second)
+	for p.Busy(accountName) {
+		if time.Now().After(deadline) {
+			t.Fatal("handler did not release the slot before the retry wait")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler did not stop after client cancellation")
+	}
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "client_cancelled") {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("upstream contacted %d times after cancellation, want 1", got)
+	}
+	assertAccountSlotFree(t, p, accountName)
 }
 
 func TestChatCompletionsSignsBenefitHeaderForGLM53Flash(t *testing.T) {
