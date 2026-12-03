@@ -80,7 +80,7 @@ func TestModelEntriesAliasesStaticAndBenefit(t *testing.T) {
 	}
 
 	// 精确 ID 与小写别名都要在（老客户端习惯用小写）。
-	for _, want := range []string{"GLM-5.2", "glm-5.2", "deepseek-v4-pro-0813"} {
+	for _, want := range []string{"GLM-5.2", "glm-5.2", "glm-5.3-flash"} {
 		if byID[want] == nil {
 			t.Errorf("缺少模型条目 %q，got=%v", want, keysOf(byID))
 		}
@@ -91,12 +91,12 @@ func TestModelEntriesAliasesStaticAndBenefit(t *testing.T) {
 	if byID["GLM-5.2"]["max_output_tokens"] != int64(8192) {
 		t.Errorf("max_output_tokens 应取自上游目录，got=%v", byID["GLM-5.2"])
 	}
-	if byID["deepseek-v4-pro-0813"]["benefit"] != true {
+	if byID["glm-5.3-flash"]["benefit"] != true {
 		t.Error("福利模型应在 /v1/models 标记 benefit")
 	}
 
 	// 动态目录缺失的模型由静态表补位（精确 ID + 小写别名），福利标记跟随静态表。
-	for _, want := range []string{"Qwen3-VL-235B", "qwen3-vl-235b", "glm-5.3-flash", "deepseek-v4-flash-0731"} {
+	for _, want := range []string{"Qwen3-VL-235B", "qwen3-vl-235b", "glm-5.3-flash"} {
 		if byID[want] == nil {
 			t.Errorf("静态兜底缺少 %q", want)
 		}
