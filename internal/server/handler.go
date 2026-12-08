@@ -78,9 +78,11 @@ var staticModels = []staticModel{
 	{ID: "GLM-5.2", ContextWindow: 202752},
 	{ID: "glm-5.2-sft-harmony", ContextWindow: 131072},
 	{ID: "Qwen3-VL-235B", ContextWindow: 131072},
-	// 限时福利（需领取；领取后实测可用，聊天自动带 maas_type: benefit）
-	{ID: "deepseek-v4-flash-0731", ContextWindow: 1048576, Benefit: true},
-	{ID: "deepseek-v4-pro-0813", ContextWindow: 1048576, Benefit: true},
+	// 限时福利（需领取；领取后实测可用，聊天自动带 maas_type: benefit）。
+	//
+	// deepseek-v4-flash-0731 / deepseek-v4-pro-0813 已从列表移除（2026-12-01）：
+	// 4 个账号逐个实测全部 TM.000010051「您当前无权调用该模型」，福利网关也
+	// 不再提供，留着只会让客户端以为可用、调一次错一次。真要回归，加回来即可。
 	{ID: "glm-5.3-flash", ContextWindow: 1048576, Benefit: true},
 }
 
