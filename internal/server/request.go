@@ -96,8 +96,8 @@ func parseChatRequest(body []byte) (*chatRequest, error) {
 	if req.Temperature != nil && (*req.Temperature < 0 || *req.Temperature > 2) {
 		return nil, errors.New("temperature must be between 0 and 2")
 	}
-	if req.TopP != nil && (*req.TopP < 0 || *req.TopP > 1) {
-		return nil, errors.New("top_p must be between 0 and 1")
+	if req.TopP != nil && (*req.TopP <= 0 || *req.TopP > 1) {
+		return nil, errors.New("top_p must be greater than 0 and at most 1")
 	}
 	for i, rm := range raw.Messages {
 		m, err := parseMessage(rm)

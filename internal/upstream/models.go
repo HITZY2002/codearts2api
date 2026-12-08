@@ -177,6 +177,29 @@ func AccountModels(accountID string) ([]ModelInfo, bool) {
 	return append([]ModelInfo(nil), ac.infos...), true
 }
 
+// MaxOutputTokens 返回各账号目录中该模型声明的最大输出 token 上限（取最大值）。
+//
+// 上游对 max_tokens 有硬上限（实测 DeepSeek-V4.1-Flash 为 64K，超过即返回
+// InferHub.001001005「request param is invalid」）。目录里没发现该模型、或
+// 条目没有 max_tokens 时 ok=false：调用方应保持透传，不要拿猜测值拦客户端。
+func MaxOutputTokens(model string) (int64, bool) {
+	key := strings.ToLower(strings.TrimSpace(model))
+	if key == "" {
+		return 0, false
+	}
+	catalog.RLock()
+	defer catalog.RUnlock()
+	var limit int64
+	for _, ac := range catalog.accounts {
+		for _, mi := range ac.infos {
+			if strings.ToLower(mi.ID) == key && mi.MaxTokens > limit {
+				limit = mi.MaxTokens
+			}
+		}
+	}
+	return limit, limit > 0
+}
+
 // AccountCatalogStale 报告某账号目录是否需重新发现（未发现或超过 CatalogTTL）。
 func AccountCatalogStale(accountID string) bool {
 	catalog.RLock()

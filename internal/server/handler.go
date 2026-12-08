@@ -737,6 +737,18 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	msgs := buildUpstreamMessages(req, toolsOn)
 
+	// max_tokens 超过模型目录声明的输出上限时，上游以 InferHub.001001005
+	// 「request param is invalid」拒绝（issue #9：>64K 必现）。在选号前按目录
+	// 快速失败并给出可读错误：不打上游，也不让参数错误连累账号健康。
+	if req.MaxTokens != nil {
+		if limit, ok := upstream.MaxOutputTokens(model); ok && int64(*req.MaxTokens) > limit {
+			writeOpenAIError(w, http.StatusBadRequest, "invalid_request",
+				fmt.Sprintf("max_tokens %d exceeds model %s max_output_tokens %d",
+					*req.MaxTokens, upstream.CanonicalModel(model), limit))
+			return
+		}
+	}
+
 	// 已经确认「所有健康账号都用不了这个模型」时直接快速失败：不必再打上游、
 	// 也不必把账号轮转一遍（轮转只会拿到同样的 not registered / benefit not found）。
 	if h.modelKnownUnusable(model) {
@@ -939,7 +951,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				markUnusable(acct.UID, model, modelAccessDeniedReason)
 			}
 			releaseSlot() // 释放槽位再换号
-			if isParamInvalidError(serr) {
+			if upstream.IsRequestParamError(serr) {
 				// Client request-param problem: rotating accounts yields the same 400,
 				// and cooling accounts takes down the whole pool for minutes.
 				writeOpenAIError(w, http.StatusBadRequest, "invalid_request",
@@ -1012,7 +1024,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					logGatewayTransient(acct.Name, werr)
 				case upstreamUnavailableReason(werr) == modelAccessDeniedReason:
 					markUnusable(acct.UID, model, modelAccessDeniedReason)
-				case !isParamInvalidError(werr):
+				case !upstream.IsRequestParamError(werr):
 					h.cfg.Pool.NoteError(acct.Name, h.cfg.ErrThreshold, h.cfg.ErrCooldown)
 				}
 			} else {
@@ -1142,9 +1154,22 @@ func pairedToolMessages(messages []openAIMessage) (map[int]bool, map[int]bool) {
 	return keepCalls, keepResults
 }
 
-// nativeTools preserves a named function choice by exposing only that function
-// to the upstream, whose tool_choice accepts strings but not a named object.
+// nativeTools validates function definitions and preserves a named choice by
+// exposing only that function to the upstream, whose tool_choice accepts strings.
 func nativeTools(tools []map[string]any, choice toolChoiceOpenAI) ([]map[string]any, error) {
+	for i, tool := range tools {
+		if tool["type"] != "function" {
+			return nil, fmt.Errorf("tools[%d].type must be function", i)
+		}
+		fn, ok := tool["function"].(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("tools[%d].function must be an object", i)
+		}
+		name, _ := fn["name"].(string)
+		if strings.TrimSpace(name) == "" {
+			return nil, fmt.Errorf("tools[%d].function.name must be a non-empty string", i)
+		}
+	}
 	if choice.Mode != "function" {
 		return tools, nil
 	}
@@ -1241,7 +1266,7 @@ func buildCompletion(model, reasoning, content string, calls []openAIToolCall, f
 // 返回 true 表示这是「模型对这个账号不可用」的模型级错误：调用方应立即结束
 // 轮转并向客户端返回明确错误（换账号也是同样的结果）。
 func (h *Handler) handleUpstreamError(acct *pool.Account, model string, err error) bool {
-	if isParamInvalidError(err) {
+	if upstream.IsRequestParamError(err) {
 		return false
 	}
 	// 平台级错误可能以 HTTP 错误（ApiError）或 SSE 内嵌错误（UpstreamError）
@@ -1279,27 +1304,6 @@ func (h *Handler) handleUpstreamError(acct *pool.Account, model string, err erro
 	}
 	h.cfg.Pool.NoteError(acct.Name, h.cfg.ErrThreshold, h.cfg.ErrCooldown)
 	return false
-}
-
-// isParamInvalidError 判断是否为上游「请求参数无效」类错误（InferHub.001001005）。
-// 这类错误是客户端请求形状问题：换账号结果相同，绝不能冷却账号（曾因此打停整池）。
-func isParamInvalidError(err error) bool {
-	if err == nil {
-		return false
-	}
-	var apiErr *upstream.ApiError
-	var streamErr *upstream.UpstreamError
-	var message string
-	switch {
-	case errors.As(err, &apiErr):
-		message = apiErr.Message
-	case errors.As(err, &streamErr):
-		message = streamErr.Code + " " + streamErr.Msg
-	default:
-		return false
-	}
-	low := strings.ToLower(message)
-	return strings.Contains(low, "inferhub.001001005") || strings.Contains(low, "request param is invalid")
 }
 
 // isConcurrentLimitError 判断是否为上游并发会话上限错误（瞬时、可重试）。

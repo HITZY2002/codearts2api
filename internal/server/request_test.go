@@ -138,6 +138,9 @@ func TestParseChatRequest(t *testing.T) {
 }
 
 func TestParseChatRequestErrors(t *testing.T) {
+	if _, err := parseChatRequest([]byte(`{"top_p":0,"messages":[{"role":"user","content":"x"}]}`)); err == nil {
+		t.Fatal("expected error: CodeArts rejects top_p=0")
+	}
 	if _, err := parseChatRequest([]byte(`{}`)); err == nil {
 		t.Fatal("expected error for empty messages")
 	}

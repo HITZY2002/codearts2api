@@ -118,7 +118,24 @@ func TestChatCompletionsRejectsInvalidNamedToolBeforeUpstream(t *testing.T) {
 }
 
 func TestChatCompletionsParamInvalidDoesNotRotateOrCoolAccounts(t *testing.T) {
-	for _, kind := range []string{"http", "first_sse", "late_sse"} {
+	for _, tc := range []struct{ code, message string }{
+		{"InferHub.001001005.400", "The request param is invalid"},
+		{"InferHub.001001014.406", "Tool type is invalid"},
+		{"InferHub.001001028.406", "top_p cannot be zero"},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			testChatCompletionsParamInvalid(t, tc.code, tc.message)
+		})
+	}
+}
+
+func testChatCompletionsParamInvalid(t *testing.T, code, message string) {
+	t.Helper()
+	errorPayload, err := json.Marshal(map[string]string{"error_code": code, "error_msg": message})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{"http", "http_406", "first_sse", "late_sse"} {
 		for _, stream := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/stream=%t", kind, stream), func(t *testing.T) {
 				var attempts atomic.Int32
@@ -131,16 +148,20 @@ func TestChatCompletionsParamInvalidDoesNotRotateOrCoolAccounts(t *testing.T) {
 						_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
 						return
 					}
-					if kind == "http" {
-						w.WriteHeader(http.StatusBadRequest)
-						_, _ = io.WriteString(w, `{"error":"InferHub.001001005.400 The request param is invalid"}`)
+					if kind == "http" || kind == "http_406" {
+						status := http.StatusBadRequest
+						if kind == "http_406" {
+							status = http.StatusNotAcceptable
+						}
+						w.WriteHeader(status)
+						_, _ = w.Write(errorPayload)
 						return
 					}
 					w.Header().Set("Content-Type", "text/event-stream")
 					if kind == "late_sse" {
 						_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n")
 					}
-					_, _ = io.WriteString(w, "event: done\ndata: {\"error_code\":\"InferHub.001001005.400\",\"error_msg\":\"The request param is invalid\"}\n\n")
+					_, _ = fmt.Fprintf(w, "event: done\ndata: %s\n\n", errorPayload)
 				}))
 				defer backend.Close()
 				h, p := toolChoiceTestHandler(t, backend.URL)
@@ -155,7 +176,7 @@ func TestChatCompletionsParamInvalidDoesNotRotateOrCoolAccounts(t *testing.T) {
 							t.Fatalf("late error did not terminate the stream: %s", rec.Body.String())
 						}
 					}
-					if rec.Code != wantStatus || !strings.Contains(rec.Body.String(), "InferHub.001001005") {
+					if rec.Code != wantStatus || !strings.Contains(rec.Body.String(), code) {
 						t.Fatalf("status=%d want=%d body=%s", rec.Code, wantStatus, rec.Body.String())
 					}
 					if attempts.Load() != int32(i+1) {
@@ -189,5 +210,33 @@ func TestChatCompletionsServerErrorsStillCoolAccounts(t *testing.T) {
 	_, healthy, disabled, cooling, _ := p.Stats()
 	if rec.Code < 500 || attempts.Load() != 2 || healthy != 0 || disabled != 0 || cooling != 2 {
 		t.Fatalf("server errors lost failover/cooldown behavior: status=%d attempts=%d healthy=%d disabled=%d cooling=%d", rec.Code, attempts.Load(), healthy, disabled, cooling)
+	}
+}
+
+func TestChatCompletionsRejectsInvalidToolDefinitionsBeforeUpstream(t *testing.T) {
+	for _, tools := range []string{
+		`[{"type":"invalid_tool_type","function":{"name":"get_weather"}}]`,
+		`[{"function":{"name":"get_weather"}}]`,
+		`[{"type":"function"}]`,
+		`[{"type":"function","function":{"name":" "}}]`,
+	} {
+		for _, choice := range []string{`"auto"`, `{"type":"function","function":{"name":"get_weather"}}`} {
+			t.Run(tools+"/"+choice, func(t *testing.T) {
+				var attempts atomic.Int32
+				backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					attempts.Add(1)
+					w.WriteHeader(http.StatusInternalServerError)
+				}))
+				defer backend.Close()
+				h, p := toolChoiceTestHandler(t, backend.URL)
+				payload := fmt.Sprintf(`{"messages":[{"role":"user","content":"hi"}],"tools":%s,"tool_choice":%s}`, tools, choice)
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(payload)))
+				if rec.Code != http.StatusBadRequest || attempts.Load() != 0 || !strings.Contains(rec.Body.String(), "tools[0]") {
+					t.Fatalf("invalid tools contacted upstream: status=%d attempts=%d body=%s", rec.Code, attempts.Load(), rec.Body.String())
+				}
+				assertToolChoicePoolHealthy(t, p)
+			})
+		}
 	}
 }
