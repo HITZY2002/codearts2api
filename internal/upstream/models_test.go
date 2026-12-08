@@ -16,12 +16,12 @@ import (
 func TestCanonicalModelKnownIndex(t *testing.T) {
 	SetAccountModels("t-canon", []ModelInfo{{ID: "Qwen3.9-Test-VL", ContextWindow: 4096}})
 	tests := []struct{ in, want string }{
-		{"Qwen3.9-Test-VL", "Qwen3.9-Test-VL"},           // 精确命中
-		{"qwen3.9-test-vl", "Qwen3.9-Test-VL"},           // 小写别名归一
-		{"glm-5.2", "GLM-5.2"},                           // 种子 + 静态别名
-		{"snap-chat", "GLM-5.2"},                         // 旧版别名
-		{"deepseek-v4-pro-0813", "deepseek-v4-pro-0813"}, // 福利种子（全小写）
-		{"unknown-model-xyz", "unknown-model-xyz"},       // 未知原样透传
+		{"Qwen3.9-Test-VL", "Qwen3.9-Test-VL"},     // 精确命中
+		{"qwen3.9-test-vl", "Qwen3.9-Test-VL"},     // 小写别名归一
+		{"glm-5.2", "GLM-5.2"},                     // 种子 + 静态别名
+		{"snap-chat", "GLM-5.2"},                   // 旧版别名
+		{"GLM-5.3-Flash", "glm-5.3-flash"},         // 福利种子（全小写）
+		{"unknown-model-xyz", "unknown-model-xyz"}, // 未知原样透传
 	}
 	for _, tc := range tests {
 		if got := CanonicalModel(tc.in); got != tc.want {
@@ -91,7 +91,7 @@ func TestDiscoveredCatalogOverridesSeed(t *testing.T) {
 		t.Error("内置模型不应走福利路由")
 	}
 	// 目录里查不到的种子模型（福利来源失败/未领取）仍要带头，否则上游按未注册模型拒。
-	if !IsBenefitModel("acct-promoted", "deepseek-v4-pro-0813") {
+	if !IsBenefitModel("acct-promoted-unknown", "glm-5.3-flash") {
 		t.Error("目录里没有的种子模型应回退种子判定")
 	}
 	// 目录明确标了福利 → 优先级最高。
@@ -265,5 +265,15 @@ func TestFetchModelsMergesSourcesAndGatesClaim(t *testing.T) {
 	mu.Unlock()
 	if gotClaims != 1 {
 		t.Fatalf("关闭自动领取后不应再提交 claim，claims=%d", gotClaims)
+	}
+}
+
+// 已下线的福利模型不得再靠冷启动种子带 maas_type: benefit 头，否则旧客户端
+// 每次请求都多打一趟注定 404 的上游（2026-12-01 实测这两个模型已无权调用）。
+func TestRetiredBenefitModelsAreNotSeeded(t *testing.T) {
+	for _, id := range []string{"deepseek-v4-flash-0731", "deepseek-v4-pro-0813"} {
+		if IsBenefitModel("acct-fresh", id) {
+			t.Errorf("%s 已下线，不应再作为福利种子", id)
+		}
 	}
 }
