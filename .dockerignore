@@ -1,4 +1,10 @@
 auths
 data
 .git
+.env
+config.json
+bin
 *.exe
+*.bak
+*.backup*
+*.log

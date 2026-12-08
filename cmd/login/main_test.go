@@ -115,3 +115,19 @@ func TestCallbackCodeInBody(t *testing.T) {
 		t.Fatal("code 未送到 channel")
 	}
 }
+
+func TestCallbackRejectsUntrustedRedirect(t *testing.T) {
+	base, _, _ := startCallback(t)
+	client := &http.Client{
+		Timeout:       5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	resp, err := client.Get(base + "?secret=s&redirect=" + url.QueryEscape("https://evil.example.com/steal"))
+	if err != nil {
+		t.Fatalf("callback: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("untrusted redirect status=%d, want 400", resp.StatusCode)
+	}
+}

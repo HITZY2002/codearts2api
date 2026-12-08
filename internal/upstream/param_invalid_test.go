@@ -15,6 +15,7 @@ func TestSendChatV2SurfacesEmbeddedParamInvalidAsBadRequest(t *testing.T) {
 		`{"error_code":"InferHub.001001005.400","error_msg":"invalid arguments"}`,
 		`{"error_code":"400","error_msg":"The request param is invalid, Please check it"}`,
 		`{"error_code":"InferHub.001001014.406","error_msg":"Tool type is invalid"}`,
+		`{"error_code":"InferHub.001001017.400","error_msg":"Model input length over limit"}`,
 		`{"error_code":"InferHub.001001028.406","error_msg":"top_p cannot be zero"}`,
 	} {
 		t.Run(payload, func(t *testing.T) {

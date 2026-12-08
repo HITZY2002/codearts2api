@@ -145,3 +145,15 @@ func TestConfirmedCampaignTitleDoesNotReportCredits(t *testing.T) {
 		}
 	}
 }
+
+func TestParseCreditStatRequiresPackageRemain(t *testing.T) {
+	doc := creditStatDoc(map[string]any{
+		"name":                  "usageTotalPackageCredit",
+		"package_credit_amount": 100.0,
+		"package_credit_used":   20.0,
+	})
+	st, err := ParseCreditStat(doc)
+	if err == nil || st != nil {
+		t.Fatalf("expected error when package_credit_remain is missing, got st=%+v err=%v", st, err)
+	}
+}

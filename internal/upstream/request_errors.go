@@ -28,6 +28,8 @@ func isRequestParamMessage(message string) bool {
 		strings.Contains(low, "request param is invalid") ||
 		strings.Contains(low, "inferhub.001001014") ||
 		strings.Contains(low, "tool type is invalid") ||
+		strings.Contains(low, "inferhub.001001017") ||
+		strings.Contains(low, "length over limit") ||
 		strings.Contains(low, "inferhub.001001028") ||
 		strings.Contains(low, "top_p cannot be zero")
 }

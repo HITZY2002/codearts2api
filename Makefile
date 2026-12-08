@@ -28,4 +28,4 @@ docker:
 	docker compose up -d --build
 
 clean:
-	rm -rf $(BINDIR) data
+	rm -rf $(BINDIR)

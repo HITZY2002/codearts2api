@@ -10,7 +10,7 @@ import (
 var panelHTMLRaw string
 
 func (h *Handler) servePanel(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/" && r.URL.Path != "/admin" && r.URL.Path != "/panel" && r.URL.Path != "/panel/" {
+	if r.URL.Path != "/" && r.URL.Path != "/admin" && r.URL.Path != "/admin/" && r.URL.Path != "/panel" && r.URL.Path != "/panel/" {
 		http.NotFound(w, r)
 		return
 	}

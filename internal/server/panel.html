@@ -146,6 +146,7 @@ input{font:inherit}
       <button class="btn" id="btnCredits">校验账号</button>
       <button class="btn" id="btnCheckin">全员签到</button>
       <button class="btn" id="btnKeepalive">保活 Token</button>
+      <button class="btn" id="btnClearAllCooldown">全员清冷却</button>
       <button class="btn" id="btnReload">重载 auths</button>
       <button class="btn ghost" id="btnLogout">退出</button>
     </div>
@@ -183,7 +184,7 @@ input{font:inherit}
             <th>操作</th>
           </tr>
         </thead>
-        <tbody id="acctBody"><tr><td colspan="8" class="empty">加载中…</td></tr></tbody>
+        <tbody id="acctBody"><tr><td colspan="9" class="empty">加载中…</td></tr></tbody>
       </table>
     </div>
   </div>
@@ -359,7 +360,7 @@ function render(data){
   const body = $("acctBody");
   const accounts = data.accounts || [];
   if (!accounts.length){
-    body.innerHTML = `<tr><td colspan="8" class="empty">暂无账号。点击右上角 <b>授权登录</b> 添加，或服务器运行 <span class="mono">./login.sh</span></td></tr>`;
+    body.innerHTML = `<tr><td colspan="9" class="empty">暂无账号。点击右上角 <b>授权登录</b> 添加，或服务器运行 <span class="mono">./login.sh</span></td></tr>`;
   } else {
     body.innerHTML = accounts.map(a => {
       const reason = a.reason || "—";
@@ -383,7 +384,8 @@ function render(data){
           ${a.disabled
             ? `<button class="btn" data-act="enable" data-uid="${escapeAttr(a.uid)}">启用</button>`
             : `<button class="btn danger" data-act="disable" data-uid="${escapeAttr(a.uid)}">禁用</button>`}
-          ${a.cooling && !a.disabled ? `<button class="btn" data-act="clear" data-uid="${escapeAttr(a.uid)}">清冷却</button>` : ""}
+          ${(a.cooling && !a.disabled) || Number(a.err_count||0) > 0 ? `<button class="btn" data-act="clear" data-uid="${escapeAttr(a.uid)}">清冷却</button>` : ""}
+          <button class="btn danger" data-act="delete" data-uid="${escapeAttr(a.uid)}">删除</button>
         </div></td>
       </tr>`;
     }).join("");
@@ -523,6 +525,7 @@ $("btnCredits").onclick = () => runAction("/admin/api/credits", {});
 $("btnRefillCredits").onclick = async () => { try { await api("/admin/api/credits/balance?refresh=1"); await loadOverview(); toast("积分余额已刷新"); } catch(e) { toast("刷新失败: " + e.message, false); } };
 $("btnCheckin").onclick = () => runAction("/admin/api/checkin", {});
 $("btnKeepalive").onclick = () => runAction("/admin/api/keepalive", {});
+$("btnClearAllCooldown").onclick = () => runAction("/admin/api/accounts/clear-cooldown", {});
 $("btnReload").onclick = () => runAction("/admin/api/reload", {});
 
 $("acctBody").addEventListener("click", async (e) => {
@@ -537,6 +540,11 @@ $("acctBody").addEventListener("click", async (e) => {
     else if (act === "enable") await runAction("/admin/api/accounts/enable", {uid});
     else if (act === "disable") await runAction("/admin/api/accounts/disable", {uid, reason:"manual disable from panel"});
     else if (act === "clear") await runAction("/admin/api/accounts/clear-cooldown", {uid});
+    else if (act === "delete") {
+      if (confirm("确认彻底删除账号 " + uid + " 及其本地凭证文件吗？")) {
+        await runAction("/admin/api/accounts/delete", {uid});
+      }
+    }
 
   } finally {
     btn.disabled = false;

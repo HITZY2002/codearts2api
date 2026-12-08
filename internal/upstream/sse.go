@@ -22,6 +22,26 @@ import (
 	"time"
 )
 
+const maxSSELineBytes = 4 << 20 // 4 MiB 单行 SSE 上限，防异常长行 OOM
+
+func readLineLimited(br *bufio.Reader, limit int) (string, error) {
+	var buf []byte
+	for {
+		frag, err := br.ReadSlice('\n')
+		buf = append(buf, frag...)
+		if limit > 0 && len(buf) > limit {
+			return "", fmt.Errorf("sse line exceeds %d bytes", limit)
+		}
+		if err == nil || err != bufio.ErrBufferFull {
+			return string(buf), err
+		}
+	}
+}
+
+func hasBytePrefix(s, prefix string) bool {
+	return len(s) >= len(prefix) && s[:len(prefix)] == prefix
+}
+
 // UpstreamError 流内业务错误。
 type UpstreamError struct {
 	Code string
@@ -35,13 +55,22 @@ func (e *UpstreamError) Error() string {
 	return fmt.Sprintf("codearts error: %s", e.Msg)
 }
 
+// APIError 将流内业务错误映射为结构化 HTTP 状态。
+func (e *UpstreamError) APIError() *ApiError {
+	if e == nil {
+		return nil
+	}
+	return classifySSEError(e.Code, e.Msg)
+}
+
 // RawCompletion 聚合结果。
 type RawCompletion struct {
-	Content   string
-	Reasoning string
-	Finish    string
-	ToolCalls []ChatToolCall
-	Usage     map[string]any
+	Content      string
+	Reasoning    string
+	Finish       string
+	ToolCalls    []ChatToolCall
+	Usage        map[string]any
+	FirstTokenAt time.Time
 }
 
 // scanLine 处理一行 SSE：CodeArts 是逐行 data:（无空行分隔），
@@ -205,6 +234,42 @@ func sortedToolCalls(calls toolCallAccumulator) []ChatToolCall {
 	return out
 }
 
+func chunkError(payload map[string]any) *UpstreamError {
+	if len(payload) == 0 {
+		return nil
+	}
+	str := func(m map[string]any, keys ...string) string {
+		for _, k := range keys {
+			if v, ok := m[k].(string); ok && strings.TrimSpace(v) != "" {
+				return strings.TrimSpace(v)
+			}
+		}
+		return ""
+	}
+	if code := str(payload, "error_code", "code"); code != "" && code != "0" {
+		return &UpstreamError{
+			Code: code,
+			Msg:  firstNonEmpty(str(payload, "error_msg", "message", "msg"), "request failed"),
+		}
+	}
+	switch errVal := payload["error"].(type) {
+	case map[string]any:
+		code := str(errVal, "code", "error_code")
+		msg := str(errVal, "message", "error_msg", "msg", "type")
+		if code != "" || msg != "" {
+			return &UpstreamError{
+				Code: code,
+				Msg:  firstNonEmpty(msg, "request failed"),
+			}
+		}
+	case string:
+		if strings.TrimSpace(errVal) != "" {
+			return &UpstreamError{Msg: strings.TrimSpace(errVal)}
+		}
+	}
+	return nil
+}
+
 // applyEvent 把单事件应用到聚合状态。
 func applyEvent(content, reason *strings.Builder, finish *string, upErr *error, event, data string) {
 	event = strings.ToLower(strings.TrimSpace(event))
@@ -230,8 +295,8 @@ func applyEvent(content, reason *strings.Builder, finish *string, upErr *error, 
 			return
 		}
 		// 纯 data 行（CodeArts 部分响应无 event 前缀）
-		if code := text("error_code", "code"); code != "" && code != "0" {
-			*upErr = &UpstreamError{Code: code, Msg: firstNonEmpty(text("error_msg", "message", "msg"), "request failed")}
+		if ue := chunkError(payload); ue != nil {
+			*upErr = ue
 			return
 		}
 		// OpenAI 风格 delta：{choices:[{delta:{content,reasoning_content}}]} → 增量追加
@@ -284,8 +349,8 @@ func applyEvent(content, reason *strings.Builder, finish *string, upErr *error, 
 		// 纯 structured QA 帧（无 text）：仅正文仍空时取 answer，避免整段 JSON 当回复
 		tryFillStructuredAnswer(content, payload)
 	case "onanswer", "answer", "delta", "message", "content":
-		if code := text("error_code", "code"); code != "" && code != "0" {
-			*upErr = &UpstreamError{Code: code, Msg: firstNonEmpty(text("error_msg", "message", "msg"), "request failed")}
+		if ue := chunkError(payload); ue != nil {
+			*upErr = ue
 			return
 		}
 		delta, finishReason := deltaFromChunk(payload)
@@ -303,7 +368,9 @@ func applyEvent(content, reason *strings.Builder, finish *string, upErr *error, 
 		}
 		if t := text("text", "content", "delta", "message"); t != "" {
 			if t == "[DONE]" || t == "[DONE] " || strings.EqualFold(t, "done") {
-				*finish = "stop"
+				if *finish == "" {
+					*finish = "stop"
+				}
 				return
 			}
 			content.Reset()
@@ -316,15 +383,21 @@ func applyEvent(content, reason *strings.Builder, finish *string, upErr *error, 
 			reason.WriteString(t)
 		}
 	case "done", "end", "finish":
-		if code := text("error_code", "code"); code != "" && code != "0" {
-			*upErr = &UpstreamError{Code: code, Msg: firstNonEmpty(text("error_msg", "message", "msg"), "request failed")}
+		if ue := chunkError(payload); ue != nil {
+			*upErr = ue
 			return
 		}
 		if f := text("finish_reason", "finish", "reason"); f != "" {
 			*finish = f
-		} else {
+		} else if *finish == "" {
 			*finish = "stop"
 		}
+	case "error":
+		if ue := chunkError(payload); ue != nil {
+			*upErr = ue
+			return
+		}
+		*upErr = &UpstreamError{Msg: firstNonEmpty(text("error_msg", "message", "msg"), strings.TrimSpace(data), "stream error")}
 	}
 }
 
@@ -395,16 +468,22 @@ func firstNonEmpty(values ...string) string {
 func AggregateRaw(r io.Reader) (*RawCompletion, error) {
 	br := bufio.NewReaderSize(r, 64*1024)
 	var (
-		content strings.Builder
-		reason  strings.Builder
-		finish  = "stop"
-		upErr   error
-		calls   = make(toolCallAccumulator)
-		usage   map[string]any
+		content      strings.Builder
+		reason       strings.Builder
+		finish       string
+		upErr        error
+		calls        = make(toolCallAccumulator)
+		usage        map[string]any
+		firstTokenAt time.Time
 	)
+	noteOutput := func() {
+		if firstTokenAt.IsZero() && (content.Len() > 0 || reason.Len() > 0 || len(calls) > 0) {
+			firstTokenAt = time.Now()
+		}
+	}
 	var pendingEvent string
 	for {
-		line, err := br.ReadString('\n')
+		line, err := readLineLimited(br, maxSSELineBytes)
 		if err != nil && err != io.EOF {
 			return nil, err
 		}
@@ -418,6 +497,7 @@ func AggregateRaw(r io.Reader) (*RawCompletion, error) {
 				applyToolCallDeltas(delta, calls)
 			}
 			applyEvent(&content, &reason, &finish, &upErr, ev, data)
+			noteOutput()
 		}
 		if err == io.EOF {
 			break
@@ -426,12 +506,16 @@ func AggregateRaw(r io.Reader) (*RawCompletion, error) {
 	if upErr != nil {
 		return nil, upErr
 	}
+	if finish == "" {
+		finish = "stop"
+	}
 	return &RawCompletion{
-		Content:   unwrapQAContent(content.String()),
-		Reasoning: reason.String(),
-		Finish:    finish,
-		ToolCalls: sortedToolCalls(calls),
-		Usage:     usage,
+		Content:      unwrapQAContent(content.String()),
+		Reasoning:    reason.String(),
+		Finish:       finish,
+		ToolCalls:    sortedToolCalls(calls),
+		Usage:        usage,
+		FirstTokenAt: firstTokenAt,
 	}, nil
 }
 
@@ -483,20 +567,58 @@ func StreamCaptureWithUsage(w http.ResponseWriter, r io.Reader, model string, on
 	br := bufio.NewReaderSize(r, 64*1024)
 	id := fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
 	sawDone := false
+	emittedFinish := false
 	var (
-		content   strings.Builder
-		reason    strings.Builder
-		finish    = "stop"
-		streamErr error
-		calls     = make(toolCallAccumulator)
-		usage     map[string]any
+		content      strings.Builder
+		reason       strings.Builder
+		finish       string
+		streamErr    error
+		calls        = make(toolCallAccumulator)
+		usage        map[string]any
+		firstTokenAt time.Time
+		textBuffer   string
 	)
 	var pendingEvent string
 
+	effectiveFinish := func() string {
+		if finish != "" {
+			return finish
+		}
+		if len(calls) > 0 {
+			return "tool_calls"
+		}
+		return "stop"
+	}
+	noteFirstOutput := func(delta map[string]any) {
+		if !firstTokenAt.IsZero() {
+			return
+		}
+		if c, _ := delta["content"].(string); c != "" {
+			firstTokenAt = time.Now()
+			return
+		}
+		if rc, _ := delta["reasoning_content"].(string); rc != "" {
+			firstTokenAt = time.Now()
+			return
+		}
+		if delta["tool_calls"] != nil || len(calls) > 0 {
+			firstTokenAt = time.Now()
+		}
+	}
 	completion := func() *RawCompletion {
-		return &RawCompletion{Content: unwrapQAContent(content.String()), Reasoning: reason.String(), Finish: finish, ToolCalls: sortedToolCalls(calls), Usage: usage}
+		return &RawCompletion{
+			Content:      unwrapQAContent(content.String()),
+			Reasoning:    reason.String(),
+			Finish:       effectiveFinish(),
+			ToolCalls:    sortedToolCalls(calls),
+			Usage:        usage,
+			FirstTokenAt: firstTokenAt,
+		}
 	}
 	writeChunk := func(delta map[string]any, fin string) error {
+		if fin != "" {
+			emittedFinish = true
+		}
 		choice := map[string]any{"index": 0, "delta": delta}
 		if fin != "" {
 			choice["finish_reason"] = fin
@@ -552,13 +674,19 @@ func StreamCaptureWithUsage(w http.ResponseWriter, r io.Reader, model string, on
 	}
 
 	for {
-		line, err := br.ReadString('\n')
+		line, err := readLineLimited(br, maxSSELineBytes)
 		if err != nil && err != io.EOF {
 			streamErr = err
 			break
 		}
 		if ev, data, ok := scanLine(strings.TrimRight(line, "\r\n"), &pendingEvent); ok {
 			if strings.TrimSpace(data) == "[DONE]" {
+				if !emittedFinish && (content.Len() > 0 || reason.Len() > 0 || len(calls) > 0) {
+					if werr := writeChunk(map[string]any{}, effectiveFinish()); werr != nil {
+						streamErr = werr
+						break
+					}
+				}
 				if !sawDone {
 					if werr := writeDONE(true); werr != nil {
 						streamErr = werr
@@ -576,7 +704,7 @@ func StreamCaptureWithUsage(w http.ResponseWriter, r io.Reader, model string, on
 			nativeDelta, nativeFinish := deltaFromChunk(payload)
 			applyToolCallDeltas(nativeDelta, calls)
 			var upErr error
-			beforeContent, beforeReason := content.Len(), reason.Len()
+			beforeReason := reason.Len()
 			applyEvent(&content, &reason, &finish, &upErr, ev, data)
 			if upErr != nil {
 				if werr := writeErr(upErr.Error()); werr != nil {
@@ -595,15 +723,23 @@ func StreamCaptureWithUsage(w http.ResponseWriter, r io.Reader, model string, on
 			if role, ok := nativeDelta["role"].(string); ok && role != "" {
 				delta["role"] = role
 			}
-			if content.Len() > beforeContent {
-				delta["content"] = content.String()[beforeContent:]
+			curContent := content.String()
+			if len(curContent) > len(textBuffer) && hasBytePrefix(curContent, textBuffer) {
+				delta["content"] = curContent[len(textBuffer):]
+				textBuffer = curContent
+			} else if curContent != "" && textBuffer == "" {
+				delta["content"] = curContent
+				textBuffer = curContent
+			} else {
+				textBuffer = curContent
 			}
 			if reason.Len() > beforeReason {
 				delta["reasoning_content"] = reason.String()[beforeReason:]
 			}
-			if toolCalls, ok := nativeDelta["tool_calls"]; ok {
+			if toolCalls, ok := nativeDelta["tool_calls"]; ok && toolCalls != nil {
 				delta["tool_calls"] = toolCalls
 			}
+			noteFirstOutput(delta)
 			if len(delta) > 0 || nativeFinish != "" {
 				if werr := writeChunk(delta, nativeFinish); werr != nil {
 					streamErr = werr
@@ -611,8 +747,8 @@ func StreamCaptureWithUsage(w http.ResponseWriter, r io.Reader, model string, on
 				}
 			}
 			if strings.EqualFold(ev, "done") || strings.EqualFold(ev, "end") || strings.EqualFold(ev, "finish") {
-				if nativeFinish == "" {
-					if werr := writeChunk(map[string]any{}, finish); werr != nil {
+				if !emittedFinish {
+					if werr := writeChunk(map[string]any{}, effectiveFinish()); werr != nil {
 						streamErr = werr
 						break
 					}
@@ -632,7 +768,12 @@ func StreamCaptureWithUsage(w http.ResponseWriter, r io.Reader, model string, on
 		}
 	}
 	if streamErr == nil && !sawDone {
-		streamErr = writeDONE(true)
+		if !emittedFinish && (content.Len() > 0 || reason.Len() > 0 || len(calls) > 0) {
+			streamErr = writeChunk(map[string]any{}, effectiveFinish())
+		}
+		if streamErr == nil {
+			streamErr = writeDONE(true)
+		}
 	}
 	if streamErr == nil && onDone != nil {
 		onDone(completion())

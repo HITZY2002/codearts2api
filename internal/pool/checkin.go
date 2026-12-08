@@ -38,17 +38,20 @@ func (p *Pool) Checkin(ctx context.Context, name string) (upstream.CheckinResult
 	if disabled {
 		return upstream.CheckinResult{}, fmt.Errorf("account disabled")
 	}
-	ok, err := p.Validate(a)
+	ok, err := p.ValidateContext(ctx, a)
 	if err != nil || !ok {
 		if err == nil {
 			err = fmt.Errorf("token invalid; re-login required")
 		}
 		return upstream.CheckinResult{}, err
 	}
-	token, ak, sk := a.Auth.Credentials()
+	authz := a.AuthSnapshot()
+	token, ak, sk := authz.Credentials()
 	client := p.cfg.CheckinClient
 	if client == nil {
+		a.mu.Lock()
 		client = a.Client
+		a.mu.Unlock()
 	}
 	result, err := client.Checkin(ctx, upstream.SignCredential{SecurityToken: token, AccessKeyID: ak, SecretAccessKey: sk})
 	if err != nil {

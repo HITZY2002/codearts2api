@@ -20,10 +20,18 @@ type openAIToolCall struct {
 	Arguments string `json:"arguments"` // JSON 字符串（OpenAI 线格式）
 }
 
+// openAIContentPart 多模态 content 分片（文本与图片 URL）。
+type openAIContentPart struct {
+	Type     string
+	Text     string
+	ImageURL string
+}
+
 // openAIMessage 拍平后的一条消息。
 type openAIMessage struct {
 	Role             string
 	Text             string
+	ContentParts     []openAIContentPart
 	ReasoningContent string
 	ToolCalls        []openAIToolCall
 	ToolCallID       string // role=tool 时对应的 call id
@@ -65,6 +73,9 @@ func parseChatRequest(body []byte) (*chatRequest, error) {
 		Temperature         *float64          `json:"temperature"`
 		TopP                *float64          `json:"top_p"`
 		ConversationID      string            `json:"conversation_id"`
+		SessionID           string            `json:"session_id"`
+		PromptCacheKey      string            `json:"prompt_cache_key"`
+		Metadata            map[string]any    `json:"metadata"`
 		Messages            []json.RawMessage `json:"messages"`
 		Tools               []map[string]any  `json:"tools"`
 		ToolChoice          json.RawMessage   `json:"tool_choice"`
@@ -75,6 +86,21 @@ func parseChatRequest(body []byte) (*chatRequest, error) {
 	if len(raw.Messages) == 0 {
 		return nil, errors.New("messages is empty")
 	}
+	convID := strings.TrimSpace(raw.ConversationID)
+	if convID == "" {
+		convID = strings.TrimSpace(raw.SessionID)
+	}
+	if convID == "" {
+		convID = strings.TrimSpace(raw.PromptCacheKey)
+	}
+	if convID == "" && raw.Metadata != nil {
+		for _, k := range []string{"session_id", "conversation_id", "chat_id"} {
+			if v, ok := raw.Metadata[k].(string); ok && strings.TrimSpace(v) != "" {
+				convID = strings.TrimSpace(v)
+				break
+			}
+		}
+	}
 	req := &chatRequest{
 		Model:           raw.Model,
 		Stream:          raw.Stream,
@@ -83,7 +109,7 @@ func parseChatRequest(body []byte) (*chatRequest, error) {
 		MaxTokens:       raw.MaxTokens,
 		Temperature:     raw.Temperature,
 		TopP:            raw.TopP,
-		ConversationID:  raw.ConversationID,
+		ConversationID:  convID,
 		Tools:           raw.Tools,
 		ToolChoice:      parseToolChoice(raw.ToolChoice),
 	}
@@ -136,6 +162,7 @@ func parseMessage(rm json.RawMessage) (openAIMessage, error) {
 	m := openAIMessage{
 		Role:             strings.ToLower(strings.TrimSpace(probe.Role)),
 		Text:             flattenContent(probe.Content),
+		ContentParts:     parseContentParts(probe.Content),
 		ReasoningContent: probe.ReasoningContent,
 		ToolCallID:       probe.ToolCallID,
 		Name:             probe.Name,
@@ -160,6 +187,46 @@ func parseMessage(rm json.RawMessage) (openAIMessage, error) {
 		}
 	}
 	return m, nil
+}
+
+func parseContentParts(raw json.RawMessage) []openAIContentPart {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || !strings.HasPrefix(trimmed, "[") {
+		return nil
+	}
+	var items []map[string]any
+	if json.Unmarshal(raw, &items) != nil || len(items) == 0 {
+		return nil
+	}
+	var parts []openAIContentPart
+	hasImage := false
+	for _, p := range items {
+		typ, _ := p["type"].(string)
+		switch strings.ToLower(strings.TrimSpace(typ)) {
+		case "text", "input_text":
+			if t, ok := p["text"].(string); ok && t != "" {
+				parts = append(parts, openAIContentPart{Type: "text", Text: t})
+			}
+		case "image_url", "input_image":
+			var imgURL string
+			switch v := p["image_url"].(type) {
+			case string:
+				imgURL = strings.TrimSpace(v)
+			case map[string]any:
+				if u, ok := v["url"].(string); ok {
+					imgURL = strings.TrimSpace(u)
+				}
+			}
+			if imgURL != "" {
+				hasImage = true
+				parts = append(parts, openAIContentPart{Type: "image_url", ImageURL: imgURL})
+			}
+		}
+	}
+	if !hasImage {
+		return nil
+	}
+	return parts
 }
 
 // flattenContent 拍平 string / 分片 content 为纯文本。
@@ -243,6 +310,14 @@ func canonical(m openAIMessage) string {
 	sb.WriteString(m.Role)
 	sb.WriteString("\x00")
 	sb.WriteString(m.Text)
+	for _, p := range m.ContentParts {
+		sb.WriteString("\x00part:")
+		sb.WriteString(p.Type)
+		sb.WriteString(":")
+		sb.WriteString(p.Text)
+		sb.WriteString(":")
+		sb.WriteString(p.ImageURL)
+	}
 	for _, c := range m.ToolCalls {
 		sb.WriteString("\x00")
 		sb.WriteString(c.ID)

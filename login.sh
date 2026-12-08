@@ -8,15 +8,16 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 AUTH_DIR="./auths"
-EXTRA=()
-if [[ "${1:-}" == "-print-only" ]]; then
-    EXTRA+=("-print-only")
-    shift
-fi
-if [[ "${1:-}" == "-auth-dir" ]]; then
-    AUTH_DIR="${2:?usage: -auth-dir <dir>}"
-    EXTRA+=("-auth-dir" "$AUTH_DIR")
-fi
+ARGS=("$@")
+i=0
+while [ $i -lt $# ]; do
+    arg="${ARGS[$i]}"
+    if [ "$arg" = "-auth-dir" ] && [ $((i+1)) -lt $# ]; then
+        AUTH_DIR="${ARGS[$((i+1))]}"
+        break
+    fi
+    i=$((i+1))
+done
 mkdir -p "$AUTH_DIR"
 
 BIN=./bin/codearts2api-login
@@ -26,4 +27,4 @@ if [ ! -x "$BIN" ]; then
     go build -o "$BIN" ./cmd/login
 fi
 
-exec "$BIN" "${EXTRA[@]}"
+exec "$BIN" "$@"

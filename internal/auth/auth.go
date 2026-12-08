@@ -4,6 +4,7 @@ package auth
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -111,10 +112,28 @@ func New(userID, userName, domainID, token, ak, sk, expiration, refreshToken, co
 	return a
 }
 
-// FileName 返回 auth 文件名。
+// UserIDSnapshot 线程安全地返回 UserID。
+func (a *Auth) UserIDSnapshot() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.UserID
+}
+
+// PathSnapshot 线程安全地返回持久化文件路径。
+func (a *Auth) PathSnapshot() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.path
+}
+
+// FileName 返回 auth 文件名（清理路径分隔符和相对跳转字符）。
 func (a *Auth) FileName() string {
-	id := strings.ReplaceAll(a.UserID, string(filepath.Separator), "_")
-	if id == "" {
+	id := strings.TrimSpace(a.UserIDSnapshot())
+	id = strings.ReplaceAll(id, "/", "_")
+	id = strings.ReplaceAll(id, "\\", "_")
+	id = strings.ReplaceAll(id, string(filepath.Separator), "_")
+	id = strings.ReplaceAll(id, "..", "_")
+	if id == "" || id == "." {
 		id = "unknown"
 	}
 	return fmt.Sprintf("codearts-%s.json", id)
@@ -224,9 +243,13 @@ func (a *Auth) Save() error {
 }
 
 // SetPath 设置文件路径（LoadDir 内部调用）。
-func (a *Auth) SetPath(p string) { a.path = p }
+func (a *Auth) SetPath(p string) {
+	a.mu.Lock()
+	a.path = p
+	a.mu.Unlock()
+}
 
-// LoadDir 加载 auths 目录下全部 codearts-*.json。
+// LoadDir 加载 auths 目录下全部 codearts-*.json，跳过损坏或缺少 token 的文件并记录日志。
 func LoadDir(dir string) ([]*Auth, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -243,16 +266,19 @@ func LoadDir(dir string) ([]*Auth, error) {
 		p := filepath.Join(dir, e.Name())
 		raw, err := os.ReadFile(p)
 		if err != nil {
-			return nil, err
+			log.Printf("[auth] read %s failed: %v", e.Name(), err)
+			continue
 		}
 		var a Auth
 		if err := json.Unmarshal(raw, &a); err != nil {
-			return nil, fmt.Errorf("parse %s: %w", e.Name(), err)
-		}
-		if a.CloudDragonTok == "" {
+			log.Printf("[auth] parse %s failed: %v", e.Name(), err)
 			continue
 		}
-		a.path = p
+		if a.CloudDragonTok == "" {
+			log.Printf("[auth] skip %s: empty cloud_dragon_token", e.Name())
+			continue
+		}
+		a.SetPath(p)
 		out = append(out, &a)
 	}
 	return out, nil
@@ -263,8 +289,12 @@ func SaveNew(dir string, a *Auth) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	a.path = filepath.Join(dir, a.FileName())
-	return a.Save()
+	target := filepath.Join(dir, a.FileName())
+	a.mu.Lock()
+	a.path = target
+	err := saveLocked(target, a)
+	a.mu.Unlock()
+	return err
 }
 
 func saveLocked(path string, v any) error {

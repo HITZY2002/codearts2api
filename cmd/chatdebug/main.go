@@ -20,6 +20,7 @@ func main() {
 	flag.Parse()
 	auths, err := auth.LoadDir(*authDir)
 	if err != nil { log.Fatalf("load: %v", err) }
+	if len(auths) == 0 { log.Fatalf("no accounts in %s", *authDir) }
 	a := auths[0]
 	cred := upstream.SignCredential{
 		AccessKeyID: a.AccessKeyID, SecretAccessKey: a.SecretAccessKey, SecurityToken: a.CloudDragonTok,
@@ -29,7 +30,7 @@ func main() {
 		"model": "GLM-5.2", "stream": true,
 		"messages": []any{map[string]any{"role":"user","content":"hi"}},
 	}
-	rc, err := c.SendChatV2(context.Background(), body, "dbg", cred, cred.SecurityToken, upstream.IsBenefitModel(a.UserID, "GLM-5.2"))
+	rc, err := c.SendChatV2(context.Background(), body, "dbg", cred, "", upstream.IsBenefitModel(a.UserID, "GLM-5.2"))
 	if err != nil { log.Fatalf("chat: %v", err) }
 	defer rc.Close()
 	br := bufio.NewReaderSize(rc, 64*1024)

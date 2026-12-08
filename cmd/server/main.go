@@ -39,12 +39,19 @@ func main() {
 	if cfg.StateFile != "" {
 		_ = os.MkdirAll(filepath.Dir(cfg.StateFile), 0o700)
 	}
-	p, err := pool.New(auths, cfg.ToPoolConfig(), cfg.StateFile)
+	lc := loginConfig(cfg, auths)
+	poolCfg := cfg.ToPoolConfig()
+	poolCfg.LoginConfig = lc
+	p, err := pool.New(auths, poolCfg, cfg.StateFile)
 	if err != nil {
 		log.Fatalf("build pool: %v", err)
 	}
 
-	c := upstream.New(120 * time.Second)
+	upstreamTimeout := time.Duration(cfg.Upstream.TimeoutSeconds) * time.Second
+	if upstreamTimeout <= 0 {
+		upstreamTimeout = 120 * time.Second
+	}
+	c := upstream.New(upstreamTimeout)
 	c.SetBenefitAutoClaim(cfg.BenefitAutoClaim)
 
 	sch := scheduler.New(scheduler.Config{
@@ -60,7 +67,7 @@ func main() {
 		Pool:         p,
 		Upstream:     c,
 		APIKey:       cfg.APIKey,
-		MaxRotate:    8,
+		MaxRotate:    cfg.MaxRotate,
 		SoftCooldown: cfg.SoftRateDur,
 		ErrThreshold: cfg.Cooldown.ErrThresh,
 		ErrCooldown:  cfg.ErrCooldownDur,
@@ -80,12 +87,12 @@ func main() {
 			"refresh_skew_minutes": cfg.Watch.RefreshSkewM,
 			"keepalive_interval":   cfg.Watch.KeepaliveInterval,
 			"max_concurrent":       cfg.MaxConcurrent,
-			"keepalive_window":     "10m",
+			"keepalive_window":     poolCfg.KeepaliveWindow.String(),
 		},
 		AuthDir:           cfg.AuthDir,
 		Listen:            cfg.Listen,
 		OAuthClient:       upstream.New(15 * time.Second),
-		LoginConfig:       loginConfig(cfg),
+		LoginConfig:       lc,
 		OAuthCallbackHost: cfg.OAuthCallbackHost,
 		HistoryFile:       historyFile(cfg),
 		HistoryLimit:      cfg.HistoryLimit,
@@ -112,6 +119,7 @@ func main() {
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("http: %v", err)
 	}
+	h.FlushConversationState()
 	log.Printf("bye")
 }
 
@@ -120,17 +128,15 @@ func main() {
 // client_id 优先取已有账号记录的取值（refresh_token 与 client_id 绑定，混用会让
 // 老账号刷新失败），其次取配置项，最后才是内置默认值。其余字段必须来自
 // DefaultLoginConfig（否则 authorize 链接会缺 host / plugin 信息）。
-func loginConfig(cfg *Config) upstream.LoginConfig {
+func loginConfig(cfg *Config, auths []*auth.Auth) upstream.LoginConfig {
 	lc := upstream.DefaultLoginConfig()
 	if cfg.LoginClientID != "" {
 		lc.ClientID = cfg.LoginClientID
 	}
-	if auths, err := auth.LoadDir(cfg.AuthDir); err == nil {
-		for _, a := range auths {
-			if id := a.ClientIDOr(""); id != "" {
-				lc.ClientID = id
-				break
-			}
+	for _, a := range auths {
+		if id := a.ClientIDOr(""); id != "" {
+			lc.ClientID = id
+			break
 		}
 	}
 	return lc

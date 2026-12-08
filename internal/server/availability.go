@@ -3,6 +3,8 @@ package server
 import (
 	"bufio"
 	"context"
+	"encoding/json"
+	"io"
 	"log"
 	"strings"
 	"sync"
@@ -64,7 +66,16 @@ type availEntry struct {
 }
 
 // probesStop 在服务退出时关闭，让带 sleep 的探测循环尽快结束。
-var probesStop = make(chan struct{})
+var (
+	probesStop     = make(chan struct{})
+	probesStopOnce sync.Once
+)
+
+func stopProbes() {
+	probesStopOnce.Do(func() {
+		close(probesStop)
+	})
+}
 
 var availability = struct {
 	sync.Mutex
@@ -79,7 +90,11 @@ var availability = struct {
 }{byKey: map[string]availEntry{}, probing: map[string]bool{}, lastTraffic: map[string]time.Time{}}
 
 func availKey(accountID, model string) string {
-	return accountID + "|" + strings.ToLower(model)
+	canonical := strings.TrimSpace(upstream.CanonicalModel(model))
+	if canonical == "" {
+		canonical = strings.TrimSpace(model)
+	}
+	return accountID + "|" + strings.ToLower(canonical)
 }
 
 // modelAvailability 返回缓存的可用性；过期视为未知。
@@ -143,12 +158,15 @@ func upstreamUnavailableReason(err error) string {
 }
 
 // probeModel 用一条最小请求真实试一次该模型，并记录结果。
-//
-// 探测会占用上游会话槽位（单账号只有 3 个并发会话），因此这里必须走账号的并发锁：
-// 拿不到锁就让位给真实请求，等下一轮再试——否则用户请求会被探测挤成
-// TM.00001041「并发会话数已达上限」。
 func (h *Handler) probeModel(acct *pool.Account, model string) {
-	if acct == nil || acct.Auth == nil {
+	h.probeModelCtx(context.Background(), acct, model)
+}
+
+func (h *Handler) probeModelCtx(ctx context.Context, acct *pool.Account, model string) {
+	if acct == nil || acct.AuthSnapshot() == nil {
+		return
+	}
+	if ctx != nil && ctx.Err() != nil {
 		return
 	}
 	// 账号一旦有真实请求在跑（或刚跑过），本轮探测整体让位：探测只是为了让
@@ -174,11 +192,19 @@ func (h *Handler) probeModel(acct *pool.Account, model string) {
 		availability.Unlock()
 	}()
 
-	token, ak, sk := acct.Auth.Credentials()
+	authz := acct.AuthSnapshot()
+	if authz == nil {
+		return
+	}
+	token, ak, sk := authz.Credentials()
 	cred := upstream.SignCredential{AccessKeyID: ak, SecretAccessKey: sk, SecurityToken: token}
-	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	parentCtx := ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	probeCtx, cancel := context.WithTimeout(parentCtx, probeTimeout)
 	defer cancel()
-	rc, err := acct.Client.ProbeModel(ctx, model, cred, upstream.IsBenefitModel(acct.UID, model))
+	rc, err := acct.Client.ProbeModel(probeCtx, model, cred, upstream.IsBenefitModel(acct.UID, model))
 	if err != nil {
 		// 并发上限是暂时的，不代表模型不可用。
 		if strings.Contains(err.Error(), "TM.00001041") {
@@ -193,13 +219,34 @@ func (h *Handler) probeModel(acct *pool.Account, model string) {
 		return
 	}
 	defer rc.Close()
-	// 读到首个事件即可：200 也要看内容，上游会把错误塞在 200 的 SSE 里。
-	br := bufio.NewReaderSize(rc, 64*1024)
+	// 读取前段 SSE（有界行数与字节上限），避免心跳帧或无换行长流 OOM，也不被 role-only 首帧遮盖后续错误。
+	const maxProbeLines = 128
+	const maxProbeBytes = 64 * 1024
+	br := bufio.NewReaderSize(io.LimitReader(rc, maxProbeBytes), 64*1024)
 	var head strings.Builder
-	for i := 0; i < 6; i++ {
-		line, err := br.ReadString('\n')
+	dataCount := 0
+	for i := 0; i < maxProbeLines && head.Len() < maxProbeBytes; i++ {
+		line, rerr := br.ReadString('\n')
+		if len(line) > maxProbeBytes-head.Len() {
+			line = line[:maxProbeBytes-head.Len()]
+		}
 		head.WriteString(line)
-		if err != nil {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "data:") {
+			if reason := upstreamUnavailableReasonText(head.String()); reason != "" {
+				markUnusable(acct.UID, model, reason)
+				log.Printf("probe %s/%s: 不可用：%s", acct.Name, model, reason)
+				return
+			}
+			payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
+			if payload != "" && payload != "[DONE]" && !strings.Contains(payload, `"heartbeat"`) {
+				dataCount++
+				if probePayloadHasOutput(payload) || dataCount >= 6 {
+					break
+				}
+			}
+		}
+		if rerr != nil {
 			break
 		}
 	}
@@ -214,6 +261,32 @@ func (h *Handler) probeModel(acct *pool.Account, model string) {
 	}
 	markUsable(acct.UID, model)
 	log.Printf("probe %s/%s: 可用", acct.Name, model)
+}
+
+func probePayloadHasOutput(raw string) bool {
+	var doc map[string]any
+	if json.Unmarshal([]byte(raw), &doc) != nil {
+		return false
+	}
+	for _, k := range []string{"text", "answer", "content"} {
+		if s, ok := doc[k].(string); ok && strings.TrimSpace(s) != "" {
+			return true
+		}
+	}
+	choices, _ := doc["choices"].([]any)
+	for _, ch := range choices {
+		cm, _ := ch.(map[string]any)
+		delta, _ := cm["delta"].(map[string]any)
+		for _, k := range []string{"content", "reasoning_content"} {
+			if s, ok := delta[k].(string); ok && s != "" {
+				return true
+			}
+		}
+		if tc, ok := delta["tool_calls"].([]any); ok && len(tc) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // upstreamUnavailableReasonText 同 upstreamUnavailableReason，作用于响应正文。
@@ -237,6 +310,10 @@ func (h *Handler) StartAvailabilityProber(ctx context.Context) { h.startAvailabi
 // 只在有账号且拿到目录后才干活，避免空转打上游。
 func (h *Handler) startAvailabilityProber(ctx context.Context) {
 	go func() {
+		<-ctx.Done()
+		stopProbes()
+	}()
+	go func() {
 		// 启动后先等服务预热：立刻探测会和刚接入的客户端抢账号槽位。
 		select {
 		case <-ctx.Done():
@@ -245,13 +322,13 @@ func (h *Handler) startAvailabilityProber(ctx context.Context) {
 		}
 		ticker := time.NewTicker(probeInterval)
 		defer ticker.Stop()
-		h.sweepAvailability()
+		h.sweepAvailabilityCtx(ctx)
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				h.sweepAvailability()
+				h.sweepAvailabilityCtx(ctx)
 			}
 		}
 	}()
@@ -259,6 +336,10 @@ func (h *Handler) startAvailabilityProber(ctx context.Context) {
 
 // sweepAvailability 对所有健康账号的已发现模型做一轮探测（跳过已有结论的）。
 func (h *Handler) sweepAvailability() {
+	h.sweepAvailabilityCtx(context.Background())
+}
+
+func (h *Handler) sweepAvailabilityCtx(ctx context.Context) {
 	availability.Lock()
 	if time.Since(availability.lastSweep) < probeInterval/2 {
 		availability.Unlock()
@@ -267,9 +348,7 @@ func (h *Handler) sweepAvailability() {
 	availability.lastSweep = time.Now()
 	availability.Unlock()
 
-	for _, acct := range h.pendingProbes() {
-		h.probeModel(acct.acct, acct.model)
-	}
+	h.runProbesCtx(ctx, h.pendingProbes())
 }
 
 // pendingProbe 一个待探测的「账号 + 模型」。
@@ -282,7 +361,7 @@ type pendingProbe struct {
 func (h *Handler) pendingProbes() []pendingProbe {
 	var out []pendingProbe
 	for _, acct := range h.cfg.Pool.Accounts() {
-		if acct == nil || acct.Auth == nil || !h.cfg.Pool.Healthy(acct.Name) {
+		if acct == nil || acct.AuthSnapshot() == nil || !h.cfg.Pool.Healthy(acct.Name) {
 			continue
 		}
 		models, ok := upstream.AccountModels(acct.UID)
@@ -301,6 +380,10 @@ func (h *Handler) pendingProbes() []pendingProbe {
 
 // runProbes 并发执行待探测列表（上限 probeConcurrency）。
 func (h *Handler) runProbes(items []pendingProbe) {
+	h.runProbesCtx(context.Background(), items)
+}
+
+func (h *Handler) runProbesCtx(ctx context.Context, items []pendingProbe) {
 	if len(items) == 0 {
 		return
 	}
@@ -308,12 +391,31 @@ func (h *Handler) runProbes(items []pendingProbe) {
 	var wg sync.WaitGroup
 	first := true
 	for _, it := range items {
-		// 让上一个探针占用的上游会话先释放，再探下一个。
+		if it.acct == nil || h.cfg.Pool.Busy(it.acct.Name) || trafficIdleFor(it.acct.UID) < probeIdleBefore {
+			continue
+		}
 		if !first {
-			select {
-			case <-time.After(probeGap):
-			case <-probesStop:
-				return
+			timer := time.NewTimer(probeGap)
+			if ctx != nil {
+				select {
+				case <-timer.C:
+				case <-probesStop:
+					timer.Stop()
+					wg.Wait()
+					return
+				case <-ctx.Done():
+					timer.Stop()
+					wg.Wait()
+					return
+				}
+			} else {
+				select {
+				case <-timer.C:
+				case <-probesStop:
+					timer.Stop()
+					wg.Wait()
+					return
+				}
 			}
 		}
 		first = false
@@ -322,7 +424,7 @@ func (h *Handler) runProbes(items []pendingProbe) {
 		go func(it pendingProbe) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			h.probeModel(it.acct, it.model)
+			h.probeModelCtx(ctx, it.acct, it.model)
 		}(it)
 	}
 	wg.Wait()

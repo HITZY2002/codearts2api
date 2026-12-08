@@ -1,6 +1,7 @@
 package upstream
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"codearts2api/internal/auth"
 )
 
 type terminalErrorReader struct{ err error }
@@ -364,3 +367,129 @@ func TestSigner(t *testing.T) {
 		t.Fatalf("headers=%v", req.Header)
 	}
 }
+
+func TestCanonicalModelTrimsAndNormalizesCase(t *testing.T) {
+	if got := CanonicalModel(" glm-5.2 "); got != "GLM-5.2" {
+		t.Fatalf("CanonicalModel(%q) = %q, want GLM-5.2", " glm-5.2 ", got)
+	}
+	if got := CanonicalModel("  GLM-5.1 "); got != "GLM-5.1" {
+		t.Fatalf("CanonicalModel(%q) = %q, want GLM-5.1", "  GLM-5.1 ", got)
+	}
+}
+
+func TestContainsHTTPCodeBoundary(t *testing.T) {
+	if !containsHTTPCode("http 429 too many", "429") {
+		t.Fatal("expected standalone 429 to match")
+	}
+	if containsHTTPCode("trace-1774291234", "429") {
+		t.Fatal("did not expect embedded digits to match 429")
+	}
+	if !containsHTTPCode("status=401, unauthorized", "401") {
+		t.Fatal("expected standalone 401 to match")
+	}
+}
+
+func TestStreamCaptureFiltersNullToolCallsAndEmitsFinishAndUsage(t *testing.T) {
+	sse := strings.Join([]string{
+		`data: {"choices":[{"delta":{"role":"assistant","content":"hi","tool_calls":null}}]}`,
+		`data: [DONE]`,
+		``,
+	}, "\n")
+	rec := &bytesRecorder{}
+	var doneRC *RawCompletion
+	err := StreamCaptureWithUsage(rec, strings.NewReader(sse), "GLM-5.2", func(rc *RawCompletion) {
+		doneRC = rc
+	}, func(rc *RawCompletion) map[string]any {
+		return map[string]any{"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+	})
+	if err != nil {
+		t.Fatalf("StreamCaptureWithUsage: %v", err)
+	}
+	out := rec.String()
+	if strings.Contains(out, `"tool_calls":null`) {
+		t.Fatalf("unexpected null tool_calls in stream: %s", out)
+	}
+	if !strings.Contains(out, `"finish_reason":"stop"`) {
+		t.Fatalf("expected finish_reason stop before [DONE]: %s", out)
+	}
+	if doneRC == nil || doneRC.FirstTokenAt.IsZero() {
+		t.Fatalf("expected FirstTokenAt to be recorded, got %+v", doneRC)
+	}
+}
+
+func TestReadLineLimitedRejectsOversizedLine(t *testing.T) {
+	big := strings.Repeat("a", 128) + "\n"
+	_, err := readLineLimited(bufio.NewReader(strings.NewReader(big)), 64)
+	if err == nil {
+		t.Fatal("expected oversized line error")
+	}
+}
+
+func TestUpstreamErrorAPIErrorMaps401(t *testing.T) {
+	ue := &UpstreamError{Code: "401", Msg: "token expired"}
+	apiErr := ue.APIError()
+	if apiErr == nil || apiErr.Status != http.StatusUnauthorized {
+		t.Fatalf("APIError() = %+v, want 401", apiErr)
+	}
+}
+
+func TestSignerPathNoDoubleEscapeAndFetchModelsCredentialsOrder(t *testing.T) {
+	if got := canonicalURI("/v1/test path/item"); got != "/v1/test%20path/item/" {
+		t.Fatalf("canonicalURI = %q, want /v1/test%%20path/item/", got)
+	}
+	req, err := http.NewRequest(http.MethodGet, "https://example.com/v1/test%20path/item", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signRequest(req, nil, SignCredential{AccessKeyID: "AK-X", SecretAccessKey: "SK-X", SecurityToken: "TOK-X"})
+	if authz := req.Header.Get("Authorization"); !strings.Contains(authz, "Access=AK-X") {
+		t.Fatalf("Authorization = %q, want Access=AK-X", authz)
+	}
+	if got := req.Header.Get("X-Security-Token"); got != "TOK-X" {
+		t.Fatalf("X-Security-Token = %q, want TOK-X", got)
+	}
+
+	var gotAuthz, gotSecTok string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if gotAuthz == "" {
+			gotAuthz = r.Header.Get("Authorization")
+			gotSecTok = r.Header.Get("X-Security-Token")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"builtinModels":[{"model_id":"GLM-5.2"}]}`)
+	}))
+	defer srv.Close()
+
+	c := New(2 * time.Second)
+	c.snapBase = srv.URL
+	c.benefitBase = srv.URL
+	acct := &auth.Auth{
+		UserID:          "u-cred",
+		CloudDragonTok:  "TOK-M",
+		AccessKeyID:     "AK-M",
+		SecretAccessKey: "SK-M",
+	}
+	_, err = c.FetchModels(acct)
+	if err != nil {
+		t.Fatalf("FetchModels: %v", err)
+	}
+	if !strings.Contains(gotAuthz, "Access=AK-M") || gotSecTok != "TOK-M" {
+		t.Fatalf("FetchModels signed with wrong credential order: authz=%q sec=%q", gotAuthz, gotSecTok)
+	}
+}
+
+type bytesRecorder struct {
+	hdr http.Header
+	buf strings.Builder
+}
+
+func (b *bytesRecorder) Header() http.Header {
+	if b.hdr == nil {
+		b.hdr = make(http.Header)
+	}
+	return b.hdr
+}
+
+func (b *bytesRecorder) Write(p []byte) (int, error) { return b.buf.Write(p) }
+func (b *bytesRecorder) WriteHeader(int)             {}
+func (b *bytesRecorder) String() string              { return b.buf.String() }

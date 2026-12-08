@@ -38,32 +38,36 @@ func main() {
 	}
 
 	refreshed := 0
+	failed := 0
 	for _, acct := range p.Accounts() {
-		need := *force || acct.Auth.ExpiringSoon(30*time.Minute) || acct.Auth.Expired()
+		authz := acct.AuthSnapshot()
+		need := *force || authz.ExpiringSoon(30*time.Minute) || authz.Expired()
 		if !need {
-			fmt.Printf("%s (%s): token ok, remaining=%s, skip\n", 
-				acct.Name, acct.UserName, acct.Auth.Remaining().Round(time.Minute))
+			fmt.Printf("%s (%s): token ok, remaining=%s, skip\n",
+				acct.Name, acct.UserName, authz.Remaining().Round(time.Minute))
 			continue
 		}
-		if acct.Auth.Refresh() == "" {
+		if authz.Refresh() == "" {
 			fmt.Printf("%s (%s): no refresh_token, need re-login\n", acct.Name, acct.UserName)
+			failed++
 			continue
 		}
-		
+
 		// 使用 pool 的 RefreshToken 方法
 		if err := p.RefreshToken(acct.Name); err != nil {
 			fmt.Printf("%s (%s): refresh error: %v\n", acct.Name, acct.UserName, err)
+			failed++
 			continue
 		}
-		fmt.Printf("%s (%s): refreshed, expires=%s\n", 
-			acct.Name, acct.UserName, acct.Auth.ExpiresAt().Format(time.RFC3339))
+		fmt.Printf("%s (%s): refreshed, expires=%s\n",
+			acct.Name, acct.UserName, authz.ExpiresAt().Format(time.RFC3339))
 		refreshed++
 	}
-	
-	fmt.Printf("\ndone, refreshed=%d/%d\n", refreshed, len(auths))
-	
-	// 退出码：如果全部成功则 0，否则 1
-	if refreshed < len(auths) {
+
+	fmt.Printf("\ndone, refreshed=%d/%d failed=%d\n", refreshed, len(auths), failed)
+
+	// 仅当有需要刷新的账号失败时返回非零退出码
+	if failed > 0 {
 		os.Exit(1)
 	}
 }

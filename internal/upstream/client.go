@@ -25,6 +25,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 // ApiError 带业务 code 的上游错误。
@@ -138,10 +139,11 @@ func New(timeout time.Duration) *Client {
 		timeout = 120 * time.Second
 	}
 	tr := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
 		MaxIdleConns:          20,
 		MaxIdleConnsPerHost:   4,
 		IdleConnTimeout:       90 * time.Second,
-		ResponseHeaderTimeout: 120 * time.Second,
+		ResponseHeaderTimeout: timeout,
 	}
 	c := &Client{
 		http:        &http.Client{Timeout: timeout, Transport: tr},
@@ -162,6 +164,11 @@ func NewWithChatEndpoint(timeout time.Duration, endpoint string) *Client {
 		c.chatURL = endpoint
 	}
 	return c
+}
+
+// IsCustomChatEndpoint 报告是否覆写了自定义 chat endpoint（通常为测试 mock）。
+func (c *Client) IsCustomChatEndpoint() bool {
+	return c != nil && strings.TrimSpace(c.chatURL) != ""
 }
 
 // chatEndpoint 返回本次请求要用的 chat-completions 地址。
@@ -420,10 +427,14 @@ type ChatOptions struct {
 // （见 models.go 的 known 索引）优先做大小写不敏感归一；旧版小写别名走下面的
 // 静态映射兜底；都不认识就原样透传。
 func CanonicalModel(id string) string {
-	if exact, ok := lookupKnownModel(id); ok {
+	trimmed := strings.TrimSpace(id)
+	if trimmed == "" {
+		return ""
+	}
+	if exact, ok := lookupKnownModel(trimmed); ok {
 		return exact
 	}
-	switch id {
+	switch strings.ToLower(trimmed) {
 	case "snap-chat", "glm-5.2":
 		return "GLM-5.2"
 	case "glm-5.1":
@@ -437,7 +448,7 @@ func CanonicalModel(id string) string {
 	case "qwen3.6-27b-vl":
 		return "Qwen3.6-27B-VL"
 	default:
-		return id
+		return trimmed
 	}
 }
 
@@ -481,6 +492,7 @@ func chatBodyV2(chatID string, messages []ChatMessage, model string, opts ChatOp
 	body := map[string]any{
 		"model":            CanonicalModel(model),
 		"stream":           true,
+		"stream_options":   map[string]any{"include_usage": true},
 		"messages":         chatMessagesToOpenAI(messages),
 		"prompt_cache_key": chatID,
 		"tool_stream":      true,
@@ -651,7 +663,7 @@ func preflightSSE(body io.ReadCloser) (io.ReadCloser, error) {
 	var prefix bytes.Buffer
 	sawRole := false
 	for prefix.Len() < 2<<20 {
-		line, err := br.ReadString('\n')
+		line, err := readLineLimited(br, maxSSELineBytes)
 		prefix.WriteString(line)
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "data:") {
@@ -698,22 +710,33 @@ func isRoleOnlyChatChunk(payload map[string]any) bool {
 
 // embeddedSSEError 识别 HTTP 200 里内嵌的上游业务错误。
 func embeddedSSEError(payload map[string]any) *ApiError {
-	code, _ := payload["error_code"].(string)
-	message, _ := payload["error_msg"].(string)
-	if code == "" || code == "0" {
-		code, _ = payload["code"].(string)
-		if message == "" {
-			message, _ = payload["message"].(string)
+	if ue := chunkError(payload); ue != nil {
+		// 仅保留 code+msg 时复用统一分类；若是顶层 code/message 且不含 error_code，
+		// 保留原行为：仅当看起来像模型错误或明确失败码时才在 preflight 拦截。
+		if ec, _ := payload["error_code"].(string); ec != "" && ec != "0" {
+			return classifySSEError(ue.Code, ue.Msg)
 		}
-		if !isModelIDError(code + " " + message) {
-			return nil
+		if payload["error"] != nil {
+			return classifySSEError(ue.Code, ue.Msg)
 		}
+		if isModelIDError(ue.Code + " " + ue.Msg) {
+			return classifySSEError(ue.Code, ue.Msg)
+		}
+		return nil
 	}
+	return nil
+}
+
+func classifySSEError(code, message string) *ApiError {
 	combined := strings.TrimSpace(code + " " + message)
 	status := http.StatusBadGateway
 	low := strings.ToLower(combined)
 	switch {
-	case strings.Contains(low, "429") || strings.Contains(low, "tm.00001041") ||
+	case containsHTTPCode(low, "401") || strings.Contains(low, "token expired") ||
+		strings.Contains(low, "unauthorized") || strings.Contains(low, "invalid token") ||
+		strings.Contains(low, "authentication"):
+		status = http.StatusUnauthorized
+	case containsHTTPCode(low, "429") || strings.Contains(low, "tm.00001041") ||
 		strings.Contains(low, "tpm") || strings.Contains(low, "并发会话"):
 		status = http.StatusTooManyRequests
 	case isModelIDError(combined) || strings.Contains(low, "002002009") || strings.Contains(low, "not registered") ||
@@ -725,6 +748,28 @@ func embeddedSSEError(payload map[string]any) *ApiError {
 		status = http.StatusBadRequest
 	}
 	return &ApiError{Code: status, Status: status, Message: truncateStr(combined, 300), Path: EpChatV2}
+}
+
+func containsHTTPCode(s, code string) bool {
+	if code == "" {
+		return false
+	}
+	isDigit := func(b byte) bool { return b >= '0' && b <= '9' }
+	start := 0
+	for {
+		idx := strings.Index(s[start:], code)
+		if idx < 0 {
+			return false
+		}
+		pos := start + idx
+		leftOK := pos == 0 || !isDigit(s[pos-1])
+		rightPos := pos + len(code)
+		rightOK := rightPos == len(s) || !isDigit(s[rightPos])
+		if leftOK && rightOK {
+			return true
+		}
+		start = pos + 1
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -795,10 +840,14 @@ func Log(format string, args ...any) {
 
 func truncateStr(s string, n int) string {
 	s = strings.TrimSpace(s)
-	if len(s) > n {
-		return s[:n]
+	if n <= 0 {
+		return ""
 	}
-	return s
+	if utf8.RuneCountInString(s) <= n {
+		return s
+	}
+	runes := []rune(s)
+	return string(runes[:n])
 }
 
 // CallerIdentity 用 STS 凭证查账号身份：GET {sts}/v5/caller-identity。
@@ -822,9 +871,9 @@ func CallerIdentity(cred SignCredential) (uid, name, domain string, err error) {
 	return out.PrincipalID, name, out.AccountID, nil
 }
 
-// CurrentUser 用 STS 凭证查账号身份：GET {snap}/snap-manager/v1/current/user。
+// CurrentUser 用 STS 凭证查账号身份：GET {snap-manager}/snap-manager/v1/current/user。
 func CurrentUser(cred SignCredential) (uid, name, domain string, err error) {
-	raw, err := signedGet(SnapEngineApiHost+EpCurrentUser, cred, "")
+	raw, err := signedGet(SnapManagerHost+EpCurrentUser, cred, "")
 	if err != nil {
 		return "", "", "", err
 	}

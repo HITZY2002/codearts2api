@@ -20,6 +20,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -175,6 +176,15 @@ func serveCallback(ln net.Listener, redirectPath string, st *callbackState, ch c
 			st.setSecret(secret)
 		}
 		if code == "" && redirect != "" {
+			u, err := url.Parse(redirect)
+			portal, portalErr := url.Parse(upstream.PortalHost)
+			if err != nil || portalErr != nil || u.Scheme != "https" || u.User != nil || !strings.EqualFold(u.Host, portal.Host) {
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte("<h3>登录失败：非法的重定向地址</h3>"))
+				return
+			}
 			http.Redirect(w, r, redirect, http.StatusTemporaryRedirect)
 			return
 		}
@@ -185,6 +195,7 @@ func serveCallback(ln net.Listener, redirectPath string, st *callbackState, ch c
 			code = vals.Get("code")
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
 		if code == "" {
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte("<h3>登录失败：缺少 code</h3>"))

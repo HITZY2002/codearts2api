@@ -47,6 +47,8 @@ type Config struct {
 	QueueRetrySeconds int `json:"queue_retry_seconds"`
 	// QueueMaxAttempts 排队重试次数上限（默认 30，约 5 分钟）。
 	QueueMaxAttempts int `json:"queue_max_attempts"`
+	// MaxRotate 单次请求最多轮转多少个账号（默认 8）。
+	MaxRotate int `json:"max_rotate"`
 
 	// BenefitAutoClaim 模型发现时自动领取限时福利（默认 true）。
 	// 领取是幂等操作（官方客户端打开模型菜单即调用），不领取时福利模型一律
@@ -85,6 +87,7 @@ func Default() *Config {
 	c.MaxConcurrent = 1            // 上游单账号最多 3 并发会话但释放慢，串行最稳
 	c.KeepaliveWindow = "10m"      // 新增：保活窗口 10 分钟
 	c.Upstream.TimeoutSeconds = 120
+	c.MaxRotate = 8
 	c.BenefitAutoClaim = true // 不领取时福利模型调用必然失败（benefit not found）
 	c.CreditsAutoClaim = true
 	c.HistoryLimit = 500
@@ -229,6 +232,16 @@ func applyEnv(c *Config) {
 			c.QueueMaxAttempts = n
 		}
 	}
+	if v := os.Getenv("CA2A_MAX_ROTATE"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			c.MaxRotate = n
+		}
+	}
+	if v := os.Getenv("CA2A_UPSTREAM_TIMEOUT_SECONDS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			c.Upstream.TimeoutSeconds = n
+		}
+	}
 	if v := os.Getenv("CA2A_BENEFIT_AUTO_CLAIM"); v != "" {
 		c.BenefitAutoClaim = v == "1" || strings.EqualFold(v, "true")
 	}
@@ -272,6 +285,9 @@ func (c *Config) normalize() error {
 	if c.MaxConcurrent <= 0 {
 		c.MaxConcurrent = 1 // 上游并发会话释放慢，单账号串行最稳
 	}
+	if c.MaxRotate <= 0 {
+		c.MaxRotate = 8
+	}
 	return nil
 }
 
@@ -290,6 +306,7 @@ func (c *Config) ToPoolConfig() pool.Config {
 		ErrCooldown:     c.ErrCooldownDur,
 		SoftCooldown:    c.SoftRateDur,
 		RefreshSkew:     time.Duration(c.Watch.RefreshSkewM) * time.Minute,
+		UpstreamTimeout: time.Duration(c.Upstream.TimeoutSeconds) * time.Second,
 		MaxConcurrent:   c.MaxConcurrent,
 		KeepaliveWindow: dur,
 	}

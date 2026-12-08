@@ -1,8 +1,10 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
@@ -10,17 +12,33 @@ import (
 // telemetryWriter 记录首次写出时间（= 首字延迟）与最终状态码。
 type telemetryWriter struct {
 	http.ResponseWriter
-	mu    sync.Mutex
-	first time.Time
-	code  int
+	mu         sync.Mutex
+	streamMode bool
+	first      time.Time
+	code       int
+}
+
+// EnableStreamTTFT 开启流式首字模式：仅在真正输出 content/reasoning/tool_calls 时记录首字时间。
+func (t *telemetryWriter) EnableStreamTTFT() {
+	t.mu.Lock()
+	t.streamMode = true
+	t.mu.Unlock()
+}
+
+// MarkFirstAt 记录首次有效输出时间（仅保留最早的非零时刻）。
+func (t *telemetryWriter) MarkFirstAt(ts time.Time) {
+	if ts.IsZero() {
+		return
+	}
+	t.mu.Lock()
+	if t.first.IsZero() || ts.Before(t.first) {
+		t.first = ts
+	}
+	t.mu.Unlock()
 }
 
 func (t *telemetryWriter) markFirst() {
-	t.mu.Lock()
-	if t.first.IsZero() {
-		t.first = time.Now()
-	}
-	t.mu.Unlock()
+	t.MarkFirstAt(time.Now())
 }
 
 func (t *telemetryWriter) WriteHeader(code int) {
@@ -33,8 +51,47 @@ func (t *telemetryWriter) WriteHeader(code int) {
 }
 
 func (t *telemetryWriter) Write(b []byte) (int, error) {
-	t.markFirst()
+	t.mu.Lock()
+	streamMode := t.streamMode
+	t.mu.Unlock()
+	if !streamMode || hasStreamOutput(b) {
+		t.markFirst()
+	}
 	return t.ResponseWriter.Write(b)
+}
+
+func hasStreamOutput(b []byte) bool {
+	s := strings.TrimSpace(string(b))
+	if !strings.HasPrefix(s, "data:") {
+		return false
+	}
+	data := strings.TrimSpace(strings.TrimPrefix(s, "data:"))
+	if data == "" || data == "[DONE]" {
+		return false
+	}
+	return hasNonEmptyJSONField([]byte(data), "content") ||
+		hasNonEmptyJSONField([]byte(data), "reasoning_content") ||
+		bytes.Contains([]byte(data), []byte(`"tool_calls":[`))
+}
+
+func hasNonEmptyJSONField(raw []byte, key string) bool {
+	needle := []byte(`"` + key + `"`)
+	if !bytes.Contains(raw, needle) {
+		return false
+	}
+	var payload map[string]any
+	if json.Unmarshal(raw, &payload) != nil {
+		return false
+	}
+	choices, _ := payload["choices"].([]any)
+	for _, ch := range choices {
+		m, _ := ch.(map[string]any)
+		delta, _ := m["delta"].(map[string]any)
+		if v, ok := delta[key].(string); ok && v != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // Flush 让 SSE 立刻下发，同时把首个字节当作首字时间。
@@ -54,14 +111,20 @@ func (t *telemetryWriter) Status() int {
 	return t.code
 }
 
-// FirstDuration 首字耗时；从未写出时返回总耗时。
+// FirstDuration 首字耗时；从未写出时返回总耗时，始终非负。
 func (t *telemetryWriter) FirstDuration(start time.Time) time.Duration {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.first.IsZero() {
-		return time.Since(start)
+		if d := time.Since(start); d > 0 {
+			return d
+		}
+		return 0
 	}
-	return t.first.Sub(start)
+	if d := t.first.Sub(start); d > 0 {
+		return d
+	}
+	return 0
 }
 
 func num(m map[string]any, key string) int {

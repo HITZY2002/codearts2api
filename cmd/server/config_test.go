@@ -148,3 +148,23 @@ func TestStripJSONCommentsEdgeCases(t *testing.T) {
 		_ = stripJSONComments([]byte(in))
 	}
 }
+
+func TestMaxRotateAndUpstreamTimeoutEnvAndPoolConfig(t *testing.T) {
+	t.Setenv("CA2A_API_KEY", "test-key")
+	t.Setenv("CA2A_MAX_ROTATE", "12")
+	t.Setenv("CA2A_UPSTREAM_TIMEOUT_SECONDS", "90")
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.MaxRotate != 12 {
+		t.Fatalf("MaxRotate = %d, want 12", cfg.MaxRotate)
+	}
+	if cfg.Upstream.TimeoutSeconds != 90 {
+		t.Fatalf("TimeoutSeconds = %d, want 90", cfg.Upstream.TimeoutSeconds)
+	}
+	pc := cfg.ToPoolConfig()
+	if pc.UpstreamTimeout.Seconds() != 90 {
+		t.Fatalf("ToPoolConfig().UpstreamTimeout = %s, want 90s", pc.UpstreamTimeout)
+	}
+}

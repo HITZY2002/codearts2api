@@ -107,8 +107,11 @@ func ParseCreditStat(doc map[string]any) (*CreditStat, error) {
 				return nil, fmt.Errorf("credit statistics: usageTotalPackageCredit has malformed package_credit_used")
 			}
 			remain, ok := numField(m, "package_credit_remain")
-			if !ok && hasKey(m, "package_credit_remain") {
-				return nil, fmt.Errorf("credit statistics: usageTotalPackageCredit has malformed package_credit_remain")
+			if !ok {
+				if hasKey(m, "package_credit_remain") {
+					return nil, fmt.Errorf("credit statistics: usageTotalPackageCredit has malformed package_credit_remain")
+				}
+				return nil, fmt.Errorf("credit statistics: usageTotalPackageCredit missing package_credit_remain")
 			}
 			expiring, ok := numField(m, "package_credit_expiring_amount")
 			if !ok && hasKey(m, "package_credit_expiring_amount") {
